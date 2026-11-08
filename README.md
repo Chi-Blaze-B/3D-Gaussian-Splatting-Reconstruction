@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/Python-3.11-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python">
   <img src="https://img.shields.io/badge/PyTorch-2.0%2B-EE4C2C?style=flat-square&logo=pytorch&logoColor=white" alt="PyTorch">
   <img src="https://img.shields.io/badge/CUDA-12.1%2B-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="CUDA">
-  <br>
+  <br><br>
 
   <!-- 核心第三方库 -->
   <img src="https://img.shields.io/badge/NumPy-1.24.0%2B-4DABCF?style=flat-square&logo=numpy&logoColor=white" alt="NumPy">
@@ -55,7 +55,7 @@
 ### 环境要求
 
 - Python 3.11（推荐）
-- CUDA 11.8+（可选，CPU 也可运行）
+- CUDA 12.1+（可选，CPU 也可运行）
 
 ### 步骤
 
