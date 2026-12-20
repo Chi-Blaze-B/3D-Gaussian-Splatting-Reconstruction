@@ -1,17 +1,4 @@
-"""
-SfM 稀疏点云 → 初始高斯，供 3D Gaussian Splatting 使用。
-
-模块职责：
-- sample_point_colors: IO + 多视角颜色采样（投影 → 可见性 → 像素取值 → 平均）。
-- initialize_gaussians: 纯数值构造高斯参数（离群点剔除、位置微扰、
-  kNN 估尺度、opacity/SH/rotation 初始化），不依赖图像 IO。
-
-颜色约定：
-  对外统一使用 uint8 [0, 255]，与 poses.SfMResult.rgb 天然对齐。
-  - sample_point_colors 返回 uint8；
-  - initialize_gaussians 接受 uint8（推荐）或 float32 [0,1]，内部转 [0,1]
-    算 SH DC，输出 "colors" 字段统一回写为 uint8。
-"""
+"""SfM 稀疏点云 → 初始高斯参数。颜色对外统一为 uint8 [0,255]，与 poses.SfMResult.rgb 对齐。"""
 
 import logging
 from typing import Callable, Optional, Tuple
@@ -76,7 +63,6 @@ def sample_point_colors(
         t = np.asarray(pose.t).reshape(3, 1)
         proj_matrices.append(intrinsics.K @ np.hstack([R, t]))
 
-    # 齐次坐标 (4, N)
     points_h = np.vstack([sparse_points.T, np.ones(n_points, dtype=np.float32)])
 
     for fi, P in enumerate(proj_matrices):
@@ -114,7 +100,6 @@ def sample_point_colors(
         elif (fi + 1) % 20 == 0:
             logger.info("颜色采样进度：%d/%d 帧", fi + 1, n_valid)
 
-    # 跨帧平均；未观测的点填可见点的中位数颜色
     visible = counts > 0
     safe_counts = np.maximum(counts, 1).astype(np.float32)
     colors_acc /= safe_counts[:, np.newaxis]
@@ -140,18 +125,13 @@ def initialize_gaussians(
 ) -> dict:
     """从稀疏点 + 采样颜色构造高斯参数（纯数值，不读图）。
 
-    步骤：
-    1. 颜色归一化（uint8 → float32 [0,1]，用于 SH DC）；
-    2. 自适应离群点剔除（阈值 = clip(场景跨度 × 5, 50, 500)）；
-    3. 位置微扰；
-    4. kNN 局部密度估尺度；
-    5. opacity / SH / rotation 初始化。
+    步骤：颜色归一化 → 离群点剔除 → 位置微扰 → kNN 估尺度 → opacity/SH/rotation 初始化。
 
     参数：
         sparse_points: (N, 3) float32，与 colors/counts 行对齐。
         colors: (N, 3) uint8 [0,255]（推荐）或 float32 [0,1]；float 且最大值
                 大于 1.5 时视为误传 [0,255]，自动 /255 并告警。
-        counts: (N,) int 每点观测数（仅用于日志）。
+        counts: (N,) int 每点观测数；仅随离群点 mask 裁剪后透传到结果（不参与计算）。
         noise_std: 位置微扰标准差。
 
     返回：
@@ -164,7 +144,6 @@ def initialize_gaussians(
     if n_in == 0:
         return _empty_result()
 
-    # 颜色归一到 float32 [0,1]，容忍 uint8 与 float 两种输入
     colors_arr = np.asarray(colors)
     if colors_arr.dtype == np.uint8:
         colors_f = colors_arr.astype(np.float32) / 255.0
@@ -197,13 +176,10 @@ def initialize_gaussians(
     # 位置微扰，避免大量点完全共面
     positions = sparse_points + np.random.randn(n, 3).astype(np.float32) * noise_std
 
-    # kNN 局部密度估尺度
     scales = _estimate_scales_knn(positions)
 
-    # opacity / SH / rotation
     opacities = np.full(n, 0.5, dtype=np.float32)
     sh_coeffs = np.zeros((n, SH_NUM_BASES, 3), dtype=np.float32)
-    # 官方 SH 约定：DC 系数 = (RGB - 0.5) / C0（eval_sh 求值补回 +0.5）
     sh_coeffs[:, 0, :] = (colors_f - 0.5) / SH_C0
     rotations = np.tile([1.0, 0.0, 0.0, 0.0], (n, 1)).astype(np.float32)
 

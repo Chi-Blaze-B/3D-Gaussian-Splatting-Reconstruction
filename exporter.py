@@ -6,6 +6,7 @@
 
 字段约定（与官方 save_ply 完全对齐）：
   x y z nx ny nz f_dc_0..2 f_rest_0..44 opacity scale_0..2 rot_0..3
+  （f_rest_0..44 为 SH 3 阶；实际字段随 sh_degree 截断/补齐）
   nx/ny/nz = 0；scale 存 log σ；opacity 存 logit（未过 sigmoid）；
   SH 存原始系数（DC 通道已是 (RGB-0.5)/C0）；rot 存 (w,x,y,z)。
 """
@@ -28,16 +29,16 @@ def write_ply(
     *,
     sh_degree: int = 0,
 ) -> None:
-    """按官方 3DGS 约定写出高斯 PLY 文件。
+    """按官方 3DGS 约定写出高斯 PLY 文件（字段约定见模块 docstring）。
 
     参数
     ----------
     output_path : str — 目标 .ply 路径。
     positions : (N, 3) float32 — XYZ。
-    scales : (N,), (N, 1) 或 (N, 3) float32 — 原始 log σ（不要传 exp 后）。
-    opacities : (N,) float32 — 原始 logit（不要传 sigmoid 后）。
-    rotations : (N, 4) float32 — 四元数 (w, x, y, z)。
-    sh_coeffs : (N, num_bases, 3) float32 — 原始 SH 系数。
+    scales : (N,), (N, 1) 或 (N, 3) float32。
+    opacities : (N,) float32。
+    rotations : (N, 4) float32。
+    sh_coeffs : (N, num_bases, 3) float32。
     sh_degree : int — 最大 SH 阶数，决定写入多少 f_rest 字段。
     """
     N = positions.shape[0]
@@ -116,21 +117,16 @@ def write_ply(
     data["y"] = positions[:, 1].astype(np.float32)
     data["z"] = positions[:, 2].astype(np.float32)
 
-    # SH DC（通道 0，已是 (RGB-0.5)/C0）
     data["f_dc_0"] = sh_coeffs[:, 0, 0].astype(np.float32)
     data["f_dc_1"] = sh_coeffs[:, 0, 1].astype(np.float32)
     data["f_dc_2"] = sh_coeffs[:, 0, 2].astype(np.float32)
-    # SH rest（通道主序）
     for i in range(n_rest):
         data[f"f_rest_{i}"] = rest_flat[:, i].astype(np.float32)
 
-    # 透明度（原始 logit）
     data["opacity"] = opacities.astype(np.float32)
-    # 尺度（原始 log σ）
     data["scale_0"] = scales[:, 0].astype(np.float32)
     data["scale_1"] = scales[:, 1].astype(np.float32)
     data["scale_2"] = scales[:, 2].astype(np.float32)
-    # 旋转（官方 rot_0..3 = w,x,y,z）
     data["rot_0"] = rotations[:, 0].astype(np.float32)
     data["rot_1"] = rotations[:, 1].astype(np.float32)
     data["rot_2"] = rotations[:, 2].astype(np.float32)
@@ -149,7 +145,7 @@ def export_training_checkpoint(
     output_path: str,
     sh_degree: Optional[int] = None,
 ) -> None:
-    """把当前训练状态导出为 PLY。sh_degree 为 None 时用 trainer.sh_degree。"""
+    """把当前高斯参数导出为 PLY；sh_degree 为 None 时取 trainer.sh_degree（缺省 3）。"""
     if sh_degree is None:
         sh_degree = getattr(trainer, "sh_degree", 3)
     p = trainer.gaussians.export_ply_dict()

@@ -3,33 +3,31 @@
   <!-- 项目标题 -->
   <img src="https://img.shields.io/badge/🌟_3D_Gaussian_Splatting-Reconstruction-FF6F00?style=flat-square&logo=github&logoColor=white" alt="Project">
   <br><br>
-
   <!-- 环境与核心依赖 -->
   <img src="https://img.shields.io/badge/Python-3.11-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python">
   <img src="https://img.shields.io/badge/PyTorch-2.0%2B-EE4C2C?style=flat-square&logo=pytorch&logoColor=white" alt="PyTorch">
   <img src="https://img.shields.io/badge/CUDA-12.1%2B-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="CUDA">
   <br><br>
-
   <!-- 核心第三方库 -->
   <img src="https://img.shields.io/badge/NumPy-1.24.0%2B-4DABCF?style=flat-square&logo=numpy&logoColor=white" alt="NumPy">
   <img src="https://img.shields.io/badge/SciPy-1.10.0%2B-8CAAE6?style=flat-square&logo=scipy&logoColor=white" alt="SciPy">
   <img src="https://img.shields.io/badge/OpenCV-headless_%7C_4.8.0%2B-5C3EE8?style=flat-square&logo=opencv&logoColor=white" alt="OpenCV">
+  <img src="https://img.shields.io/badge/scikit--learn-1.3.0%2B-F7931E?style=flat-square&logo=scikit-learn&logoColor=white" alt="scikit-learn">
+  <img src="https://img.shields.io/badge/joblib-1.3.0%2B-FFB000?style=flat-square&logo=python&logoColor=white" alt="joblib">
+  <img src="https://img.shields.io/badge/pyceres-2.6.0%2B-00A98F?style=flat-square" alt="pyceres">
   <img src="https://img.shields.io/badge/PySide6-6.5.0%2B-41CD52?style=flat-square&logo=qt&logoColor=white" alt="PySide6">
   <img src="https://img.shields.io/badge/Matplotlib-3.7.0%2B-11557C?style=flat-square&logo=matplotlib&logoColor=white" alt="Matplotlib">
   <img src="https://img.shields.io/badge/psutil-5.9.0%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="psutil">
   <br><br>
-
   <!-- 核心功能模块 -->
   <img src="https://img.shields.io/badge/GUI-PySide6-41CD52?style=flat-square&logo=qt&logoColor=white" alt="GUI">
-  <img src="https://img.shields.io/badge/SfM-COLMAP_%7C_OpenCV-5C3EE8?style=flat-square&logo=opencv&logoColor=white" alt="SfM">
+  <img src="https://img.shields.io/badge/SfM-OpenCV_%7C_COLMAP_%7C_pyceres-5C3EE8?style=flat-square&logo=opencv&logoColor=white" alt="SfM">
   <img src="https://img.shields.io/badge/Rendering-Real_Time-FF4500?style=flat-square" alt="Rendering">
   <br><br>
-
   <!-- 兼容性与许可证 -->
   <img src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-0078D4?style=flat-square&logo=windows&logoColor=white" alt="Platform">
   <img src="https://img.shields.io/badge/License-Apache_2.0-1E90FF?style=flat-square&logo=apache&logoColor=white" alt="License">
   <br><br>
-
   <!-- 社区动态（自动实时更新） -->
   <img src="https://img.shields.io/github/stars/Chi-Blaze-B/3D-Gaussian-Splatting-Reconstruction?style=flat-square&color=yellow&logo=github" alt="Stars">
   <img src="https://img.shields.io/github/forks/Chi-Blaze-B/3D-Gaussian-Splatting-Reconstruction?style=flat-square&color=blue&logo=github" alt="Forks">
@@ -37,287 +35,179 @@
   <img src="https://img.shields.io/github/last-commit/Chi-Blaze-B/3D-Gaussian-Splatting-Reconstruction?style=flat-square&color=green&logo=github" alt="Last Commit">
 </p>
 
-基于 Python 的视频转 3D 高斯泼溅（3DGS）工作流。输入一段视频，输出一个 `.ply` 文件，可用官方 3DGS 查看器（https://github.com/graphdeco-inria/gaussian-splatting ）浏览重建的三维场景。
+本项目用于将**视频或图片文件夹**重建为三维模型。输入一段环绕物体或场景拍摄的视频或一组照片，程序将输出一个 `.ply` 文件（常用的三维模型文件格式）；使用支持 3D Gaussian Splatting（3DGS，三维高斯泼溅）的查看器打开，即可旋转、缩放查看重建结果。官方查看器及安装说明见 <https://github.com/graphdeco-inria/gaussian-splatting>。也可通过搜索“3DGS 在线查看器 / Gaussian Splatting viewer”选择在线查看器，上传 `.ply` 文件进行浏览。
 
-**核心光栅化器完全基于 PyTorch 实现**，无需编译 CUDA 扩展，支持 SH 0–3 阶球谐函数，排序式逐像素 splat 向量化。整体流程还依赖 OpenCV、SciPy、PySide6、matplotlib、psutil 等库。
+## 安装
 
-- **纯 PyTorch 光栅化器**：无需编译 CUDA 扩展，支持 SH 0–3 阶，开箱即用。
-- **鲁棒姿态估计**：内置 ORB/SIFT 增量式 SfM，含 EM-BA、回环检测、PGO、多视图三角化；也可选用 COLMAP 后端。
-- **智能采样**：均匀、光流驱动（smart）、两阶段（视差+光流+清晰度）三种策略，含时间覆盖兜底与分层选择。
-- **自适应密度控制**：训练中自动分裂/复制/修剪高斯，保护高梯度点。
-- **硬件自适应配置**：按实际训练设备自动推导分块、半径与高斯数量上限。
-- **暗色主题 GUI**：实时损失曲线、帧预览、日志输出，支持回环/PGO、AMP 等开关。
-- **断点续训**：保存完整训练状态，恢复时从上次中断帧继续。
----
+运行环境要求 **Python 3.11**。支持使用 NVIDIA GPU（显卡）加速，也支持仅使用 CPU 运行；CPU 模式下处理速度较慢。
 
-## 📦 安装
+1. **获取代码并准备环境**（可选：使用 conda 创建独立的 Python 环境）
 
-### 环境要求
-
-- Python 3.11（推荐）
-- CUDA 12.1+（可选，CPU 也可运行）
-
-### 步骤
-
-1. **创建 Conda 环境**（可选）
    ```bash
+   git clone https://github.com/Chi-Blaze-B/3D-Gaussian-Splatting-Reconstruction
+   cd 3D-Gaussian-Splatting-Reconstruction
+   # 可选：使用 conda 创建独立环境
    conda create -n gs python=3.11
    conda activate gs
    ```
-2. **安装 PyTorch**
+
+2. **安装 PyTorch**（深度学习框架；根据硬件选择 GPU 版或 CPU 版）
+
    ```bash
-   # GPU 示例（CUDA 12.1）
+   # GPU（CUDA 12.1）
    pip install torch --index-url https://download.pytorch.org/whl/cu121
    # CPU
    pip install torch --index-url https://download.pytorch.org/whl/cpu
    ```
-3. **安装 OpenCV（headless）**
-   ```bash
-   pip install opencv-python-headless
-   ```
-   必须使用 headless 版本，避免与 PySide6 的 Qt 库冲突。
-4. **安装其他依赖**
-   ```bash
-   pip install numpy scipy PySide6 matplotlib "psutil>=5.9.0"
-   ```
-5. **（可选）COLMAP 后端**
 
-   需自行安装 COLMAP 并加入 PATH。`colmap_poses.py` 查找顺序：项目内 `colmap-x64-windows-nocuda/bin/colmap.exe` → 系统 PATH 中的 `colmap`。
-6. **克隆仓库**
+3. **安装其余依赖**
+
    ```bash
-   git clone https://github.com/Chi-Blaze-B/3D-Gaussian-Splatting-Reconstruction
+   pip install -r requirements.txt
    ```
 
-## 🚀 使用方式
+安装 GPU 版 PyTorch 后，**无需**单独安装 CUDA Toolkit（NVIDIA GPU 计算开发工具包），所需运行库已包含在 PyTorch 中。
 
-### 1. 命令行接口（CLI）
+**COLMAP（可选）**：COLMAP 是一款独立的 SfM（Structure from Motion，运动恢复结构）工具，用于估计相机位姿（相机在拍摄每张照片时的位置与朝向）。若位姿估计失败、有效位姿过少或拍摄帧数较多，可安装 COLMAP：从 COLMAP 官网或 GitHub Releases 页面下载，并将其所在目录加入系统 `PATH`；随后在图形界面的“位姿估算”中选择 `COLMAP`，或在命令行中使用 `--pose-estimator colmap`。启用 COLMAP 后，内置 SfM 的特征描述子、初始焦距猜测等选项不参与主位姿估计（例外：`--sampling-mode two-stage` 抽帧时的粗位姿估计仍使用 `--feature-type`）。
 
-基本用法：
-```bash
-python cli.py --video input.mp4 --output output.ply
-```
-#### 常用参数
+## 图形界面（GUI）
 
-| 参数 | 说明 | 默认值 |
-|------|------|--------|
-| `--video` | 输入视频路径 | 必填 |
-| `--output` | 输出 PLY 文件路径 | `output.ply` |
-| `--workdir` | 工作目录 | `./workdir` |
-| `--fps` | 采样帧率 | `15.0` |
-| `--scale` | 画面缩放（0~1） | `0.5` |
-| `--min-frames / --max-frames` | 最少/最多提取帧数 | `30 / 200` |
-| `--sampling-mode` | uniform / smart / two-stage | `uniform` |
-| `--num-epochs` | 训练轮数 | `3000` |
-| `--device` | auto / cpu / cuda | `auto` |
-| `--max-gaussians` | 高斯上限；不指定则按设备自动选择 | `None` |
-| `--sh-degree` | 球谐阶数（0~3） | `0` |
-| `--sh-warmup-steps` | SH 升温步数 | `200` |
-| `--ssim-warmup-steps` | SSIM 升温步数 | `500` |
-| `--ssim-weight-max` | SSIM 最大权重 | `0.2` |
-| `--random-background` | 随机黑白背景 | `False` |
-| `--train-focal` | 训练中微调焦距 | `False` |
-| `--amp` | 混合精度 fp16（需 CUDA + Volta 架构及以后显卡） | `False` |
-| `--pose-estimator` | opencv / colmap | `opencv` |
-| `--feature-type` | orb / sift（仅 opencv 后端） | `orb` |
-| `--use-focal-guess` | 以 1.0×图像长边作为初始像素焦距（约 53° 长边方向 FOV）传给位姿估计器；仅 `--pose-estimator opencv` 时生效 | `False` |
-| `--no-loop` | 关闭回环检测（默认回环检测开启；短序列 / 纯前向拍摄可关闭，加速并减少误回环风险） | 不传时开启 |
-| `--no-pgo` | 关闭位姿图优化（默认 PGO 开启；无回环时收益有限，可关闭） | 不传时开启 |
-| `--resume-dir` | 从工作目录续训 | `None` |
-| `--eval-every` | 每 N 轮打印日志 | `500` |
-| `--show-config` | 打印硬件自适应配置后退出 | `False` |
-#### 示例
+在项目目录下运行：
 
-```bash
-# 基础用法
-python cli.py --video input.mp4 --output out.ply
-
-# 智能采样 + SH3 + 焦距自校准
-python cli.py --video input.mp4 --output out.ply --sampling-mode smart --sh-degree 3 --train-focal
-
-# 两阶段采样 + COLMAP
-python cli.py --video input.mp4 --output out.ply --sampling-mode two-stage --pose-estimator colmap \
-    --sh-degree 3 --random-background --train-focal --max-gaussians 500000
-
-# 短序列 / 纯前向拍摄：关闭回环与 PGO 加速
-python cli.py --video input.mp4 --output out.ply --no-loop --no-pgo
-
-# 查看当前设备自适应渲染配置
-python cli.py --video input.mp4 --device cuda --show-config
-```
-
-### 2. 图形界面（GUI）
-
-启动 GUI：
 ```bash
 python gui.py
 ```
 
-GUI 提供：
+1. 在左侧“输入类型”中选择“视频文件”或“图片集（文件夹）”，并选择对应的输入文件或目录。输出文件默认为 `output.ply`，工作目录默认为 `./workdir`，通常保持默认值即可。
+2. 其余参数可保持默认值：默认训练 **1000 轮**，球谐（SH，用于表现随视角变化的光照与反光）阶数为 **3**，并开启自动微调焦距（在训练中校正相机焦距）。“高斯上限”默认按显卡可用显存与帧分辨率自动估算（不使用 GPU 的 CPU 模式保持保守档位），一般无需修改；如遇显存不足可手动下调。
+3. 向下滚动左侧栏，点击 **“▶ 开始重建”**；右侧的“帧预览 / 运行日志 / 损失曲线”标签页可用于查看输入帧、运行日志与训练损失。
+4. 训练完成后，在输出路径获取 `.ply` 文件，并使用支持 3DGS 的查看器打开（参见上文中的官方查看器链接或在线查看器）。
 
-- 视频、输出路径、工作目录选择
-- 采样策略、训练轮次、高斯预算等参数配置
-- 高斯上限随设备（CPU/CUDA）自动刷新范围与默认值
-- 帧缩略图预览、分页浏览
-- 帧级和轮次级损失曲线
-- 日志输出、中断训练并保存检查点
-- “使用初始焦距猜测”开关、随机背景、焦距自校准、AMP 等训练选项
-- 回环检测、位姿图优化开关（仅 OpenCV 位姿估计时生效）
-- 自动检测 `training_state.pt` 并续训
+训练过程中可点击 **“■ 停止”** 中断，当前进度会被保存。下次使用同一工作目录再次点击“开始重建”时，程序将自动从上次进度继续训练。
 
-**注意**：GUI 提供“使用初始焦距猜测”开关，等价于 CLI 的 `--use-focal-guess`，但不支持自定义像素焦距值。GUI 无 `--eval-every` 对应控件，日志全量展示。GUI 通过工作目录自动检测 `training_state.pt` 续训，无需类似 `--resume-dir` 的配置项。GUI 默认值与 CLI 有差异：训练轮次默认 1000（CLI 为 3000）、SH 阶数默认 3（CLI 为 0）、随机背景默认开（CLI 为关）、焦距自校准默认开（CLI 为关）、初始焦距猜测默认开（CLI 为关），以界面为准。回环检测与 PGO 在 GUI 与 CLI 中均默认开启，CLI 可用 `--no-loop` / `--no-pgo` 关闭。
+## 命令行接口（CLI）
 
----
+全部参数可通过 `python cli.py --help` 查看。
 
-## 🧩 核心模块
-
-| 模块 | 功能 |
-|------|------|
-| `frames.py` | 视频帧提取，支持 uniform / smart / two-stage 采样；时间覆盖兜底与分层选择 |
-| `poses.py` | 纯 OpenCV+SciPy 增量式 SfM（ORB/SIFT），含 EM-BA、回环检测、PGO、多视图三角化 |
-| `colmap_poses.py` | COLMAP 封装，备选姿态估计后端 |
-| `point_cloud.py` | 稀疏点云初始化高斯参数，离群点剔除、kNN 尺度估计、多视图颜色采样 |
-| `gaussian.py` | 3DGS 核心：纯 PyTorch 光栅化器、Trainer、自适应密度控制、硬件自适应 |
-| `exporter.py` | 导出标准 PLY，兼容官方查看器 |
-| `gui.py` | PySide6 暗色主题图形界面 |
-| `cli.py` | 命令行入口，集成完整流程 |
-
-## 📋 输入数据要求
-
-### 视角数
-
-| 路径 | 最低视角数 | 推荐视角数 |
-|------|-----------|-----------|
-| OpenCV（自研 SfM） | 30 帧 | 50~60 帧 |
-| COLMAP | 60 帧 | 100~200 帧 |
-
-### 帧间重叠率
-
-- 相邻两帧像素重叠建议 ≥70%。
-- `--fps` 越高重叠越大；过高会导致 COLMAP 注册帧过少。
-- 运动模糊会降低匹配成功率。
-
-### 曝光 / 白平衡
-
-- 自动曝光/白平衡跳变会干扰 SfM 与 BA，建议锁定或预处理。
-- RAW 或手动曝光素材重建上限更高。
-
-### 场景环绕度
-
-- 单面可见只能重建拍摄范围，未拍摄面为空白。
-- 360° 环绕建议每 ~30° 至少一个机位。
-- 垂直方向缺失会导致地板/天花板欠拟合。
-
-### 分辨率
-
-- 特征匹配建议 ≥480p。
-- `--scale 0.5` 时 1080p 训练为 960×540。
-- 过高分辨率 + 大量高斯可能 OOM。
-
-### 动态场景
-
-3DGS 假设场景静态。移动物体会产生重影/形变，属于方法边界。
-## 🎯 姿态估计后端选择
-
-| 后端 | 命令 | 适用场景 |
-|------|------|----------|
-| OpenCV + ORB（默认） | `--pose-estimator opencv --feature-type orb` | 纹理丰富，速度最快 |
-| OpenCV + SIFT | `--pose-estimator opencv --feature-type sift` | 纹理不足或短序列，更稳健但慢 |
-| COLMAP | `--pose-estimator colmap` | 长序列（≥60 帧），质量更高 |
-
-**推荐**：
-
-- 短序列（<60 帧）：OpenCV 后端。
-- 长序列（≥60 帧）：优先 COLMAP。
-- 不确定：先用默认 OpenCV + ORB。
-- 回环检测与 PGO 仅 OpenCV 后端可通过 CLI / GUI 控制；COLMAP 后端使用其自身重建流程。
-
-## 🧠 硬件自适应渲染配置
-
-- `device` 决定分档依据：`cuda` → 显存；`cpu` → 系统内存；`auto` → 自动判断。
-- 配置写入 `RenderConfig`：`raster_chunk` / `radius_max` / `max_gaussians` / `source` / `hardware_gb`。
-- `--max-gaussians` 只覆盖高斯上限，其余渲染参数不变。
-- 查看方式：
-  ```bash
-  python cli.py --video input.mp4 --device cuda --show-config
-  ```
-
-GPU 分档参考：<4GB 150k、<6GB 250k、<8GB 350k、<12GB 500k、<16GB 700k、<24GB 1M、≥24GB 1.5M。  
-CPU 分档参考：<8GB 50k、<16GB 100k、<32GB 200k、<64GB 300k、<128GB 400k、≥128GB 600k。
-
-`render_config` 会随检查点保存，续训时同步恢复。
-
-## 📈 训练细节
-
-- **SfM**：ORB/SIFT 增量式，E 矩阵初始化，三角化/PnP 重定位，局部/全局 BA，EM 软内点，回环 BoW+PnP，PGO Huber，多视图 DLT 重三角化，尺度归一化。
-- **损失**：`(1 - w_ssim) * L1 + w_ssim * SSIM`，SSIM 权重线性升温。
-- **密度控制**：按梯度分位数自适应分裂/复制，修剪低不透明度高斯，保护高梯度高斯。
-- **初始稠密化**：高斯少于 2000 时自动 8 倍扩增。
-- **学习率衰减**：指数衰减。
-- **SH 升温**：前 `sh_warmup_steps` 步逐步提升 SH 阶数。
-- **梯度裁剪**：全局范数限制 10.0。
-- **光栅化器**：排序式逐像素 splat 向量化，分块控制显存，支持 SH 0–3。
-- **混合精度**：`--amp` 仅 CUDA + Tensor Core（Volta 及以后）有收益，默认关闭。
-- **帧内存预加载**：训练前预解码为 uint8 RGB，减少磁盘 IO。
-- **Loss 发散保护**：单步 loss 超过阈值时保存检查点并中断。
-- **焦距自校准**：`--train-focal` 时优化 fx、fy，带步长与漂移限制。
-## 💾 断点续训
-
-工作目录保存：
-
-| 文件 | 内容 |
-|------|------|
-| `frame_paths.txt` | 帧路径列表 |
-| `frame_meta.json` | GUI / CLI 写入的帧元数据（video/scale/fps/sampling_mode/feature_type） |
-| `intrinsics.npy`、`poses.npy`、`sparse_points.npy` | 内参、位姿、稀疏点云 |
-| `gaussian_params.npz` | 初始化高斯参数 |
-| `training_state.pt` | 完整训练状态 |
-| `best_training_state.pt` | 历史最优训练状态 |
-| `sparse_points.ply` | 稀疏点云导出（仅 OpenCV 后端生成，可选，供 MeshLab / CloudCompare 检查） |
-
-恢复训练：
 ```bash
-python cli.py --video input.mp4 --resume-dir ./workdir --output restored.ply
+# 视频 → 三维模型
+python cli.py --video input.mp4 --output output.ply
+
+# 图片文件夹 → 三维模型
+python cli.py --images ./photos --output output.ply
+
+# 图片集：使用 SIFT 特征匹配、初始焦距估计与 SH 3
+python cli.py --images ./photos --output output.ply --feature-type sift --use-focal-guess --sh-degree 3
+
+# 中断后续训（仍需提供原始输入）
+python cli.py --video input.mp4 --resume-dir ./workdir --output output.ply
+
+# 视频：两阶段智能采样 + COLMAP 位姿估计
+python cli.py --video input.mp4 --output output.ply --sampling-mode two-stage --pose-estimator colmap
+
+# 关闭自研 SfM 的无标定径向畸变自标定（避免第二遍重建）
+python cli.py --images ./photos --output output.ply --no-self-calibrate
+
+# 查看硬件自适应渲染配置（--video 仅为占位参数，无需实际存在；路径存在时按真实输入与 --scale 后的分辨率计算）
+python cli.py --video input.mp4 --device auto --show-config
 ```
 
-恢复时从上次中断帧继续；高斯数不同也可恢复；渲染配置同步恢复。  
-`best_loss` 从 `training_state.pt` 恢复；`best_training_state.pt` 仅保存历史最优，恢复流程不会自动读取。
+CLI 与 GUI 的默认训练设置不同：命令行默认训练 3000 轮、SH 阶数 0，且关闭焦距自校准（`--train-focal` 默认关闭）；图形界面默认训练 1000 轮、SH 阶数 3，并开启自动微调焦距。图形界面适合一般使用，命令行适合批量处理与脚本调用。
 
-## ⚙️ 高级参数建议
+以下按功能分组列出全部 36 个参数。标注“仅自研 SfM 生效”的参数仅作用于内置自研 SfM，在 `--pose-estimator colmap` 下不参与主位姿估计。
 
-- `--sampling-mode two-stage`：快速运动或视角变化剧烈时使用。
-- `--sh-degree 3`：最强视角相关效果，训练时间略增。
-- `--max-gaussians`：不指定则按设备自动选择；可手动下调。
-- `--train-focal`：运动估计不准时改善几何一致性。
-- `--random-background`：提升前景质量，背景透明区域可能受干扰。
-- `--feature-type sift`：低纹理 / 短序列更稳健，速度慢。
-- `--pose-estimator colmap`：长序列推荐。
-- `--no-loop`：短序列 / 纯前向拍摄可关，加速并减少误回环风险。
-- `--no-pgo`：无回环时收益有限，可关。
+### 输入与输出
 
-## 📝 注意事项
+| 参数 | 作用 | 默认值 | 适用范围 |
+|------|------|--------|----------|
+| `--video` | 输入视频文件路径（与 `--images` 二选一） | 必填其一 | 视频输入；与 `--images` 互斥 |
+| `--images` | 输入图片集文件夹路径（与 `--video` 二选一）；仅读取顶层目录中的 `jpg/jpeg/png/bmp/tif/tiff/webp` 图片，按文件名自然排序，至少 2 张 | 必填其一 | 图片集输入；与 `--video` 互斥 |
+| `--output` | 输出 `.ply` 文件路径 | `output.ply` | 视频与图片集均适用 |
+| `--workdir` | 中间文件与检查点的工作目录 | `./workdir` | 视频与图片集均适用；指定 `--resume-dir` 时被其覆盖 |
 
-- 通常 100~200 帧效果较好。
-- 长序列优先 COLMAP；短序列 OpenCV 即可。
-- GUI 遇到 CUDA OOM 会尝试降低高斯上限并修剪；CLI 需手动降低 `--max-gaussians`。
-- 有显卡但想用 CPU 训练时务必显式传 `--device cpu`。
-- 启动时自动绑定所有逻辑核心。
-- 纯 PyTorch 光栅化器无需编译 CUDA 扩展，完成环境配置即可直接运行。
-- `--amp` 仅对 Volta 架构及以后有 Tensor Core 收益，无 Tensor Core 或低端显卡通常收益很小甚至变慢，建议关闭。
-- 回环检测与 PGO 默认开启；短序列或纯前向拍摄可关闭以加速。
-## ⚠️ 已知限制
+### 帧提取
 
-- 性能数字因硬件、分辨率、场景而异。
-- 动态场景 / 运动物体会产生重影或形变，需 4D-GS 类扩展，目前无计划支持。
-- 反射 / 镜面表面偶见重建效果不理想，目前正在优化。
-- 训练开销与推理/渲染 FPS 无关；导出的 `.ply` 可用官方 CUDA viewer 实时浏览。
+| 参数 | 作用 | 默认值 | 适用范围 |
+|------|------|--------|----------|
+| `--sampling-mode` | 视频帧采样策略：`uniform` 均匀采样；`smart` 基于光流与清晰度；`two-stage` 结合粗位姿视差、光流与纹理 | `uniform` | 仅视频输入生效 |
+| `--fps` | 目标帧率，用于按原视频帧率换算目标帧数；结果受 `--min-frames`、`--max-frames` 与视频总帧数限制 | `15.0` | 仅视频输入生效 |
+| `--scale` | 画面缩放系数，取值大于 0 且不超过 1（如 `0.5` 表示宽高各缩小为一半） | `None`（视频 `0.5`；图片集 `1.0`） | 视频与图片集均适用 |
+| `--min-frames` | 最少提取帧数，作为目标帧数的下界 | `30` | 仅视频输入生效 |
+| `--max-frames` | 最多帧数：视频为抽取帧数上限；图片集图片数超过该值时按顺序均匀抽取 | `200` | 视频与图片集均适用 |
 
-## 📄 许可证
+### 位姿估计（自研 SfM 与 COLMAP）
 
-Apache-2.0，欢迎自由使用和修改。
+| 参数 | 作用 | 默认值 | 适用范围 |
+|------|------|--------|----------|
+| `--pose-estimator` | 相机位姿估计后端：`opencv` 为内置自研增量式 SfM；`colmap` 为外部 COLMAP（需已安装并加入 `PATH`）；COLMAP 下自研 SfM 专属开关不参与主位姿估计（`--feature-type` 仍用于 `two-stage` 粗位姿估计） | `opencv` | 视频与图片集均适用 |
+| `--feature-type` | 特征描述子类型：`orb` 速度较快；`sift` 更稳定；`rootsift` 为实验性选项，暂不建议使用 | `orb` | 仅自研 SfM 生效；`two-stage` 抽帧的粗位姿估计亦使用 |
+| `--use-focal-guess` | 以 1.0×图像长边作为初始像素焦距（约 53° 长边方向视场角）传给位姿估计器；图片集建议开启 | `False`（关闭） | 仅自研 SfM 生效 |
+| `--no-loop` | 关闭回环检测；短序列或纯前向拍摄可关闭，以加速并降低误回环风险 | `False`（回环检测开启） | 仅自研 SfM 生效 |
+| `--no-pgo` | 关闭位姿图优化；无回环时收益有限 | `False`（位姿图优化开启） | 仅自研 SfM 生效 |
+| `--global-matching` | 启用全局匹配扩展；需回环检测开启且关键帧数达到 15（完成 BoW 训练后生效） | `False`（关闭） | 仅自研 SfM 生效；需未指定 `--no-loop` |
+| `--no-self-calibrate` | 关闭无标定输入时的径向畸变 k1 自标定；关闭后可避免第二遍重建 | `False`（自标定开启） | 仅自研 SfM 生效 |
+| `--self-calib-iter` | 在自标定第二遍后进一步估计残余 k1，超过阈值时执行第三遍；会增加耗时 | `False`（关闭） | 仅自研 SfM 生效 |
+| `--rot-edge-weight` | 两视图旋转一致性边权重；`0` 表示关闭 | `None`（内部默认 `100`） | 仅自研 SfM 生效 |
+| `--pose-outlier-deg` | 位姿离群检测的角度阈值（单位：度）；`0` 表示关闭 | `None`（内部默认 `12°`） | 仅自研 SfM 生效 |
+| `--ba-threads` | BA（pyceres）线程数 | `1` | 仅自研 SfM 生效 |
+| `--feat-workers` | 特征提取并行进程数 | `None`（自动） | 仅自研 SfM 生效 |
+| `--no-accel` | 关闭 SfM 的 Cython 加速内核，回退纯 Python 实现；结果一致但较慢 | `False`（Cython 加速开启） | 仅自研 SfM 生效 |
+| `--pnp-probe` | 开启 PnP 失败帧的只读诊断探针；不改变重建产物 | `False`（关闭） | 仅自研 SfM 生效 |
 
-## 🙏 致谢
+### 训练
 
-3D Gaussian Splatting 原始论文与开源代码。  
-OpenCV、PyTorch、SciPy、PySide6、matplotlib 等优秀开源库。
+| 参数 | 作用 | 默认值 | 适用范围 |
+|------|------|--------|----------|
+| `--num-epochs` | 训练轮数 | `3000` | 视频与图片集均适用 |
+| `--device` | 运行设备：`auto` 在 CUDA 可用时使用 GPU，否则使用 CPU；也可显式指定 `cpu` 或 `cuda` | `auto` | 视频与图片集均适用；同时决定 `--show-config` 的输出 |
+| `--max-gaussians` | 高斯点数量上限（正整数）；不指定时按可用显存与帧分辨率自动计算（NVRTC 默认档位，可通过 `--show-config` 查看）；显式指定时按其值覆盖自动上限，请自行确认显存足够；显存不足时可调小 | `None`（自动） | 视频与图片集均适用 |
+| `--eval-every` | 每 N 轮输出一次损失；首轮与续训首轮也会输出 | `500` | 视频与图片集均适用 |
+| `--sh-degree` | 球谐（SH）阶数（取值 0～3）：`0` 仅漫反射，`3` 完整视角相关；数值越高光照与反光细节越丰富，训练略慢 | `0` | 视频与图片集均适用 |
+| `--sh-warmup-steps` | 每提升 1 阶球谐所需的步数（每经过该步数升高 1 阶，直至达到 `--sh-degree`；总预热步数为 `--sh-warmup-steps × --sh-degree`）；`0` 表示直接使用 `--sh-degree` | `200` | 视频与图片集均适用；`--sh-degree > 0` 时生效 |
+| `--ssim-warmup-steps` | SSIM 权重从 0 线性提升至 `--ssim-weight-max` 的步数；`0` 表示直接使用上限值 | `500` | 视频与图片集均适用 |
+| `--ssim-weight-max` | 预热后的 SSIM 权重上限 | `0.2` | 视频与图片集均适用 |
+| `--random-background` | 训练时随机使用黑色或白色背景 | `False`（关闭） | 视频与图片集均适用 |
+| `--train-focal` | 训练时学习焦距（焦距自校准） | `False`（关闭） | 视频与图片集均适用 |
+| `--amp` | 混合精度训练（fp16）；带 Tensor Core 的 NVIDIA 显卡可获得加速，光栅化器保持 fp32 | `False`（关闭） | 仅 CUDA 生效 |
 
-如有问题，欢迎提 Issue 或 PR。Happy Splatting!
+### 续训与诊断
+
+| 参数 | 作用 | 默认值 | 适用范围 |
+|------|------|--------|----------|
+| `--resume-dir` | 从指定工作目录续训（目录须已存在，并覆盖 `--workdir`）；若目录中已保存训练进度则恢复，否则从头训练；续训时渲染配置按本次运行重新计算（不沿用检查点中的旧上限与半径） | `None` | 续训；仍需提供 `--video` 或 `--images` |
+| `--show-config` | 按 `--device` 与输入分辨率打印硬件自适应渲染配置后退出；输入路径不存在时按 1920×1080 参考估算 | `False`（关闭） | 诊断输出；仍需提供 `--video` 或 `--images` 占位参数（无需实际存在） |
+
+## 输入素材建议
+
+**视频或照片的拍摄要求：**
+
+- **帧数或张数**：通常 30～60 帧（张）即可；长序列可使用 100～200 帧以获得更稳定的结果，但处理时间相应增加。视频会自动抽帧，默认最多 200 帧。
+- **拍摄方式**：保持相机缓慢、平稳地环绕物体移动，相邻画面重叠度建议达到 **70% 以上**；避免原地仅转动镜头，以及快速移动或突然停止。
+- **光线**：保持光照稳定，避免自动曝光与白平衡大幅变化；避免运动模糊，以免降低重建成功率。
+- **场景**：拍摄期间物体与人员应尽量保持静止；应从多个角度环绕拍摄，未拍到的表面在重建结果中将为空白。
+
+**图片文件夹（`--images` 或图形界面的“图片集”）：**
+
+- 支持 `jpg / jpeg / png / bmp / tif / tiff / webp` 格式，仅读取该文件夹顶层的图片，不读取子文件夹。
+- 按文件名自然排序（例如 `img2` 排在 `img10` 之前），建议使用 `0001.jpg`、`0002.jpg` 等连续命名。
+- 至少需要 2 张图片；超过 200 张时程序会自动均匀抽取，可通过 `--max-frames` 调整上限。
+- 建议使用同一台相机、同一分辨率拍摄。
+
+**路径要求**：建议工作目录使用仅包含英文字母、数字等 ASCII 字符的路径，避免中文或特殊字符。
+
+## 常见问题
+
+- **提示“有效位姿太少”或“有效位姿过少”**：表示程序无法为足够多的照片确定拍摄时的相机位姿（位置与朝向）。可尝试：① 使用 `--feature-type sift`（图形界面中将“特征描述子”设为 SIFT）；② 降低拍摄移动速度，提高相邻画面的重叠度；③ 安装 COLMAP 并将其设为位姿估计工具。
+- **提示显存不足（CUDA out of memory）**：表示显卡内存不足。高斯数量上限已默认按可用显存与帧分辨率自动计算；如仍不足，可调小 `--max-gaussians`，或将 `--scale` 进一步调小（视频默认 0.5，可降至 0.25；图片集默认 1.0，可降至 0.5）。图形界面遇到显存不足时会自动降低高斯数量上限并重新训练当前轮次（下调后的上限会同步到界面并在续训时保留）；命令行需手动调整。
+- **训练速度较慢**：可减少训练轮数（`--num-epochs`）或减少帧数。使用 CPU 训练速度较慢；检测到 NVIDIA GPU 时程序会自动使用 GPU，也可通过 `--device cuda` 显式指定。
+- **训练中断后如何续训**：图形界面中保持同一工作目录，再次点击“开始重建”即可自动续训；命令行中通过 `--resume-dir ./workdir` 指向原工作目录，同时仍需提供原来的 `--video` 或 `--images`。续训时会按当前设备、帧分辨率与本次指定的参数重新确定渲染配置（半径与高斯上限），不再沿用旧检查点中保存的保守档位。
+- **画面中存在运动物体（如行人、车辆、飘动的树叶）**：运动物体会导致重影或变形。3DGS 仅适用于静态场景，拍摄时应避免画面中出现运动物体。
+- **玻璃、镜面、金属等反光表面**：当前方法对此类表面的重建效果有限；更换拍摄角度或场景通常更有效。
+
+## 许可证与致谢
+
+本项目基于 Apache-2.0 许可证发布，允许使用、修改与分发（需遵守许可证条款）。
+
+感谢 3D Gaussian Splatting 原论文作者、开源贡献者，以及 PyTorch、OpenCV、PySide6 等开源项目。
+
+如遇问题或有改进建议，可提交 Issue 或 Pull Request。

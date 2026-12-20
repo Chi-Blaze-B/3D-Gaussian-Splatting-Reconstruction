@@ -1,6 +1,8 @@
-"""视频转 3D 高斯泼溅 — PySide6 图形界面。"""
+"""视频 / 图片集转 3D 高斯泼溅 — PySide6 图形界面。"""
 
+import html
 import logging
+import math
 import os
 import sys
 import time
@@ -17,6 +19,7 @@ import torch
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.ticker import MaxNLocator
 
 import psutil
 
@@ -45,12 +48,28 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QLineEdit, QFileDialog, QProgressBar, QTextEdit,
     QScrollArea, QMessageBox, QStackedWidget, QFormLayout, QListWidget,
-    QFrame, QGraphicsDropShadowEffect, QCheckBox,
+    QFrame, QCheckBox, QProxyStyle, QStyle, QScrollBar,
 )
-from PySide6.QtCore import Qt, QThread, Signal, QPoint, QPropertyAnimation, QTimer
-from PySide6.QtGui import QPixmap, QImage, QFont, QColor, QPainter
+from PySide6.QtCore import (
+    Qt, QThread, Signal, QPoint, QPropertyAnimation, QTimer, QEvent, QRectF,
+)
+from PySide6.QtGui import (
+    QPixmap, QImage, QFont, QColor, QPainter, QPen, QPainterPath,
+    QTextCursor, QTextBlockFormat, QTextCharFormat,
+)
 
-from frames import extract_frames
+from frames import (
+    extract_frames,
+    prepare_image_frames,
+    list_image_files,
+    read_image_bgr,
+    build_frame_meta,
+    compare_frame_meta,
+    build_sfm_meta,
+    compare_sfm_meta,
+    DEFAULT_VIDEO_SCALE,
+    DEFAULT_IMAGE_SCALE,
+)
 from poses import estimate_poses, CameraPose, FrameStatus
 from point_cloud import initialize_gaussians, sample_point_colors
 from gaussian import (
@@ -63,79 +82,366 @@ from exporter import export_training_checkpoint
 # ---------------------------------------------------------------------------
 # 设计系统
 # ---------------------------------------------------------------------------
+# 色板：bg / bg_sidebar 为窗口与侧栏底；bg_panel / bg_card 依次提亮一档分层；
+#       按钮在卡片底色上再提亮一档（btn_bg + btn_border），确保清晰可辨；
+#       accent 为唯一强调色（进度条 / 主按钮 / 选中态），success / danger 仅用于语义操作。
+# 间距刻度：4 / 8 / 12 / 16 / 20 / 24（SPACING_1..6）；圆角刻度：4 / 8 / 12（细节 2 / 6 / 10）。
+# 字体：FONT_SANS；主标题 19px SemiBold、页面标题 16px SemiBold、卡片标题 14px SemiBold、
+#       步骤标题 / 副标题 / 表单标签 13px、正文/输入/按钮/选项 13px、
+#       辅助/状态 11px、日志 12px 等宽；
+#       粗体标签统一 font-weight: 600 + letter-spacing: 0.2px（按钮/激活页签仅 600，无字距）。
+# 状态：交互控件显式定义 hover / pressed / focus / disabled；不使用渐变、阴影与 3D 边。
 C = {
-    "bg":             "#0f1724",
-    "bg_sidebar":     "#141e2c",
-    "bg_panel":       "#192436",
-    "bg_card":        "#1c2a3e",
-    "bg_input":       "#0f1724",
-    "border":         "#253346",
-    "border_light":   "#1e2a38",
-    "border_focus":   "#3498db",
-    "text_primary":   "#e6edf3",
-    "text_secondary": "#8b949e",
-    "text_muted":     "#6e7681",
-    "accent":         "#3498db",
-    "accent_hover":   "#5dade2",
-    "success":        "#2ecc71",
-    "success_bg":     "#239b56",
-    "danger":         "#e74c3c",
-    "danger_bg":      "#c0392b",
-    "purple":         "#9b59b6",
-    "title":          "#ffffff",
+    "bg":                 "#0a0c10",
+    "bg_sidebar":         "#0e1116",
+    "bg_panel":           "#131822",
+    "bg_card":            "#161b23",
+    "bg_input":           "#0a0c10",
+    "bg_hover":           "#1c2431",
+    "bg_pressed":         "#0e131c",
+    "bg_sunken":          "#141a24",
+    "bg_log":             "#080a0e",
+    "bg_popup":           "#171d27",
+    "bg_item_hover":      "#1f2733",
+    "border":             "#222a36",
+    "border_light":       "#1a212b",
+    "border_hover":       "#2f3947",
+    "border_focus":       "#4c8dff",
+    "text_primary":       "#e7ecf3",
+    "text_secondary":     "#98a2b3",
+    "text_muted":         "#5d6675",
+    "text_log":           "#b8c2cf",
+    "text_disabled":      "#6f7d90",
+    "accent":             "#4c8dff",
+    "accent_hover":       "#6ba0ff",
+    "accent_pressed":     "#3a78e0",
+    "accent_focus":       "#a9c8ff",
+    "accent_text":        "#6ba0ff",
+    "success":            "#34d399",
+    "success_bg":         "#1c8a5f",
+    "success_hover":      "#25a374",
+    "success_pressed":    "#147250",
+    "danger":             "#f87171",
+    "danger_bg":          "#a12c2c",
+    "danger_hover":       "#bb3737",
+    "danger_pressed":     "#872323",
+    "danger_fg":          "#fff1f1",
+    "warning":            "#e5a84b",
+    "purple":             "#6b7fa8",
+    "point_cloud":        "#6b7fa8",
+    "title":              "#e7ecf3",
+    "btn_bg":             "#223044",
+    "btn_hover":          "#2d3e56",
+    "btn_pressed":        "#182333",
+    "btn_border":         "#3b4e68",
+    "btn_hover_border":   "#56769f",
+    "btn_pressed_border": "#2c3b50",
+    "btn_disabled_bg":    "#1a2230",
+    "btn_disabled_fg":    "#6f7d90",
+    "btn_disabled_border": "#2e3a4a",
+    "tab_active":         "#283548",
+    "tab_active_hover":   "#33445b",
+    "tab_active_border":  "#46618a",
+    "scrollbar_hover":    "#3a4453",
+    "checkbox_disabled":  "#2a3a55",
+    "on_accent":          "#ffffff",
 }
 
-RADIUS_CARD = 12
-RADIUS_INPUT = 8
+FONT_SANS = 'Inter, "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif'
+FONT_MONO = '"JetBrains Mono", "Consolas", monospace'
+
+RADIUS_XS = 2
+RADIUS_SM = 4
+RADIUS_INPUT = 6
 RADIUS_BTN = 8
+RADIUS_LG = 10
+RADIUS_CARD = 12
+
+SPACING_1 = 4
+SPACING_2 = 8
+SPACING_3 = 12
+SPACING_4 = 16
+SPACING_5 = 20
+SPACING_6 = 24
+FORM_LABEL_WIDTH = 104
+
+_LABEL_PX = {9: 11, 10: 11, 11: 13, 12: 14, 13: 14, 14: 16, 15: 16, 16: 17, 18: 19}
+
+
+def label_qss(color, font_size, bold=False):
+    px = _LABEL_PX.get(font_size, font_size)
+    weight = "600" if bold else "400"
+    tracking = " letter-spacing: 0.2px;" if bold else ""
+    return (
+        f"color: {color}; font-size: {px}px; font-weight: {weight};{tracking} "
+        f"font-family: {FONT_SANS}; background: transparent;"
+    )
 
 
 def card_bg():
     return (
-        f"background-color: {C['bg_card']}; "
+        f"RoundedCard {{ background-color: {C['bg_card']}; "
         f"border: 1px solid {C['border']}; "
-        f"border-radius: {RADIUS_CARD}px;"
+        f"border-radius: {RADIUS_CARD}px; }}"
     )
 
 
-def input_fg():
-    return (
-        f"background-color: {C['bg_input']}; "
-        f"color: {C['text_primary']}; "
-        f"border: 1px solid {C['border']}; "
-        f"border-radius: {RADIUS_INPUT}px; "
-        f"padding: 6px 12px; font-size: 12px;"
-    )
+def line_edit_qss(selector="QLineEdit"):
+    return f"""
+        {selector} {{
+            background-color: {C['bg_input']};
+            color: {C['text_primary']};
+            border: 1px solid {C['border']};
+            border-radius: {RADIUS_INPUT}px;
+            padding: {SPACING_2}px {SPACING_3}px;
+            font-size: 13px;
+            font-family: {FONT_SANS};
+            selection-background-color: {C['accent']};
+            selection-color: {C['on_accent']};
+        }}
+        {selector}:hover {{ border-color: {C['border_hover']}; }}
+        {selector}:focus {{
+            border: 1px solid {C['border_focus']};
+        }}
+        {selector}:disabled {{
+            background-color: {C['btn_disabled_bg']};
+            color: {C['btn_disabled_fg']};
+            border-color: {C['btn_disabled_border']};
+        }}
+    """
+
+
+def _spin_button_qss():
+    return f"""
+        QPushButton {{
+            background-color: {C['btn_bg']};
+            color: {C['text_primary']};
+            border: 1px solid {C['btn_border']};
+            border-radius: {RADIUS_SM}px;
+            font-size: 13px;
+            font-weight: 500;
+            padding: 0;
+            font-family: {FONT_SANS};
+        }}
+        QPushButton:focus {{ border-color: {C['border_focus']}; color: {C['accent_text']}; }}
+        QPushButton:hover {{
+            background-color: {C['btn_hover']};
+            border-color: {C['btn_hover_border']};
+            color: {C['accent_text']};
+        }}
+        QPushButton:pressed {{
+            background-color: {C['btn_pressed']};
+            border-color: {C['btn_pressed_border']};
+            color: {C['accent_text']};
+        }}
+        QPushButton:disabled {{
+            background-color: {C['btn_disabled_bg']};
+            color: {C['btn_disabled_fg']};
+            border-color: {C['btn_disabled_border']};
+        }}
+    """
+
+
+def _spin_edit_qss():
+    return f"""
+        QLineEdit {{
+            background-color: {C['bg_input']};
+            color: {C['text_primary']};
+            border: 1px solid {C['border']};
+            border-radius: {RADIUS_INPUT}px;
+            padding: 2px 4px;
+            font-size: 13px;
+            font-family: {FONT_SANS};
+            selection-background-color: {C['accent']};
+            selection-color: {C['on_accent']};
+        }}
+        QLineEdit:hover {{ border-color: {C['border_hover']}; }}
+        QLineEdit:focus {{ border: 2px solid {C['border_focus']}; padding: 1px 3px; }}
+        QLineEdit:disabled {{
+            background-color: {C['btn_disabled_bg']};
+            color: {C['btn_disabled_fg']};
+            border-color: {C['btn_disabled_border']};
+        }}
+    """
+
+
+def button_qss(bg, fg, border, hover_bg, hover_border, pressed_bg, pressed_border,
+               focus_border=None, radius=RADIUS_BTN, font_size=13, font_weight=500):
+    focus_border = focus_border or C["border_focus"]
+    return f"""
+        QPushButton {{
+            background-color: {bg};
+            color: {fg};
+            border: 1px solid {border};
+            border-radius: {radius}px;
+            padding: {SPACING_2}px {SPACING_4}px;
+            font-size: {font_size}px;
+            font-weight: {font_weight};
+            font-family: {FONT_SANS};
+        }}
+        QPushButton:focus {{ border-color: {focus_border}; }}
+        QPushButton:hover {{ background-color: {hover_bg}; border-color: {hover_border}; }}
+        QPushButton:pressed {{ background-color: {pressed_bg}; border-color: {pressed_border}; }}
+        QPushButton:disabled {{
+            background-color: {C['btn_disabled_bg']};
+            color: {C['btn_disabled_fg']};
+            border-color: {C['btn_disabled_border']};
+        }}
+    """
+
+
+TAB_QSS = f"""
+    QPushButton#tabBtnActive {{
+        background-color: {C['tab_active']};
+        color: {C['text_primary']};
+        border: 1px solid {C['tab_active_border']};
+        border-radius: {RADIUS_INPUT}px;
+        padding: 8px 16px;
+        font-size: 13px;
+        font-weight: 600;
+        font-family: {FONT_SANS};
+    }}
+    QPushButton#tabBtnActive:focus {{ border-color: {C['border_focus']}; }}
+    QPushButton#tabBtnActive:hover {{ background-color: {C['tab_active_hover']}; }}
+    QPushButton#tabBtnActive:pressed {{ background-color: {C['bg_pressed']}; }}
+    QPushButton#tabBtnActive:disabled {{ color: {C['text_disabled']}; }}
+
+    QPushButton#tabBtnInactive {{
+        background-color: transparent;
+        color: {C['text_secondary']};
+        border: 1px solid transparent;
+        border-radius: {RADIUS_INPUT}px;
+        padding: 8px 16px;
+        font-size: 13px;
+        font-weight: 500;
+        font-family: {FONT_SANS};
+    }}
+    QPushButton#tabBtnInactive:focus {{ border-color: {C['border_focus']}; }}
+    QPushButton#tabBtnInactive:hover {{
+        background-color: {C['btn_bg']};
+        color: {C['text_primary']};
+        border-color: {C['btn_border']};
+    }}
+    QPushButton#tabBtnInactive:pressed {{ background-color: {C['bg_pressed']}; }}
+    QPushButton#tabBtnInactive:disabled {{ color: {C['text_disabled']}; }}
+"""
+
+
+def _scrollbar_qss():
+    return f"""
+        QScrollBar:vertical {{
+            background: transparent; width: 6px; margin: 0; border: none;
+        }}
+        QScrollBar::handle:vertical {{
+            background: transparent; border-radius: 3px; min-height: {SPACING_6}px;
+        }}
+        QScrollBar[hovered="true"]::handle:vertical {{ background: {C['tab_active_border']}; }}
+        QScrollBar::handle:vertical:hover {{ background: {C['scrollbar_hover']}; }}
+        QScrollBar::handle:vertical:pressed {{ background: {C['scrollbar_hover']}; }}
+        QScrollBar::handle:vertical:disabled {{ background: transparent; }}
+        QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+            height: 0px; width: 0px; border: none; background: transparent;
+        }}
+        QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
+
+        QScrollBar:horizontal {{
+            background: transparent; height: 6px; margin: 0; border: none;
+        }}
+        QScrollBar::handle:horizontal {{
+            background: transparent; border-radius: 3px; min-width: {SPACING_6}px;
+        }}
+        QScrollBar[hovered="true"]::handle:horizontal {{ background: {C['tab_active_border']}; }}
+        QScrollBar::handle:horizontal:hover {{ background: {C['scrollbar_hover']}; }}
+        QScrollBar::handle:horizontal:pressed {{ background: {C['scrollbar_hover']}; }}
+        QScrollBar::handle:horizontal:disabled {{ background: transparent; }}
+        QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
+            height: 0px; width: 0px; border: none; background: transparent;
+        }}
+        QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{ background: transparent; }}
+    """
 
 
 # ---------------------------------------------------------------------------
 # 自定义控件
 # ---------------------------------------------------------------------------
 
+class AppStyle(QProxyStyle):
+    """在 QProxyStyle 层自绘复选框指示器，保证 checked 对勾稳定显示。"""
+
+    def pixelMetric(self, metric, option=None, widget=None):
+        if metric in (QStyle.PM_IndicatorWidth, QStyle.PM_IndicatorHeight):
+            return 14
+        if metric == QStyle.PM_CheckBoxLabelSpacing:
+            return SPACING_2
+        return super().pixelMetric(metric, option, widget)
+
+    def drawPrimitive(self, element, option, painter, widget=None):
+        if element not in (QStyle.PE_IndicatorCheckBox,
+                           QStyle.PE_IndicatorItemViewItemCheck):
+            return super().drawPrimitive(element, option, painter, widget)
+
+        state = option.state
+        enabled = bool(state & QStyle.State_Enabled)
+        hover = bool(state & QStyle.State_MouseOver)
+        sunken = bool(state & QStyle.State_Sunken)
+        checked = bool(state & QStyle.State_On)
+        focused = bool(state & QStyle.State_HasFocus)
+
+        if not enabled:
+            if checked:
+                fill = border = C["checkbox_disabled"]
+            else:
+                fill, border = C["bg_sidebar"], C["border_light"]
+            check_color = C["text_log"]
+        elif checked:
+            if sunken:
+                fill = C["accent_pressed"]
+            elif hover:
+                fill = C["accent_hover"]
+            else:
+                fill = C["accent"]
+            border = C["accent_focus"] if focused else fill
+            check_color = C["on_accent"]
+        else:
+            fill = C["bg_sunken"] if sunken else C["bg_input"]
+            border = C["border_focus"] if (hover or focused) else C["border_hover"]
+            check_color = C["on_accent"]
+
+        rect = option.rect
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.translate(rect.x(), rect.y())
+        box = QRectF(0.5, 0.5, 13.0, 13.0)
+        painter.setPen(QPen(QColor(border), 1.0))
+        painter.setBrush(QColor(fill))
+        painter.drawRoundedRect(box, 4, 4)
+
+        if checked:
+            path = QPainterPath()
+            path.moveTo(3.6, 7.3)
+            path.lineTo(5.9, 9.6)
+            path.lineTo(10.5, 4.4)
+            pen = QPen(QColor(check_color), 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawPath(path)
+        painter.restore()
+
+
 class RoundedCard(QFrame):
-    """带圆角与阴影的卡片容器。"""
+    """带圆角与细边框的卡片容器。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setStyleSheet(card_bg())
         self.setContentsMargins(0, 0, 0, 0)
-        shadow = QGraphicsDropShadowEffect(self)
-        shadow.setBlurRadius(20)
-        shadow.setXOffset(0)
-        shadow.setYOffset(4)
-        shadow.setColor(QColor(0, 0, 0, 100))
-        self.setGraphicsEffect(shadow)
 
 
 class StyledLabel(QLabel):
     def __init__(self, text="", font_size=11, color=None, bold=False, parent=None):
         super().__init__(text, parent)
         c = color or C["text_secondary"]
-        w = "bold;" if bold else ""
-        self.setStyleSheet(
-            f"color: {c}; font-size: {font_size}pt; font-weight: {w}; "
-            f"font-family: 'Microsoft YaHei UI', 'Segoe UI', sans-serif;"
-        )
+        self.setStyleSheet(label_qss(c, font_size, bold))
 
 
 class StyledSpinBox(QWidget):
@@ -151,20 +457,12 @@ class StyledSpinBox(QWidget):
         self._single_step = 1
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(2, 2, 2, 2)
-        layout.setSpacing(2)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
 
-        btn_style = f"""
-            QPushButton {{
-                background-color: transparent; color: {C['text_secondary']}; border: none;
-                border-radius: 6px; font-size: 16px; font-weight: bold; padding: 0; line-height: 1;
-            }}
-            QPushButton:hover {{
-                background-color: {C['border_light']}; color: {C['accent']};
-            }}
-        """
+        btn_style = _spin_button_qss()
         self._btn_down = QPushButton("−", self)
-        self._btn_down.setFixedSize(24, 28)
+        self._btn_down.setFixedSize(26, 30)
         self._btn_down.setCursor(Qt.PointingHandCursor)
         self._btn_down.setStyleSheet(btn_style)
         self._btn_down.clicked.connect(self._decrement)
@@ -173,19 +471,12 @@ class StyledSpinBox(QWidget):
         self._edit.setAlignment(Qt.AlignCenter)
         self._edit.setMaxLength(12)
         self._edit.setText(str(self._value))
-        self._edit.setStyleSheet(f"""
-            QLineEdit {{
-                background-color: {C['bg_input']}; color: {C['text_primary']};
-                border: 1px solid {C['border']}; border-radius: 6px;
-                padding: 2px 4px; font-size: 12px;
-                font-family: 'Microsoft YaHei UI', 'Segoe UI', sans-serif;
-            }}
-            QLineEdit:focus {{ border: 1px solid {C['border_focus']}; }}
-        """)
+        self._edit.setStyleSheet(_spin_edit_qss())
         self._edit.returnPressed.connect(self._commit_value)
+        self._edit.editingFinished.connect(self._commit_value)
 
         self._btn_up = QPushButton("+", self)
-        self._btn_up.setFixedSize(24, 28)
+        self._btn_up.setFixedSize(26, 30)
         self._btn_up.setCursor(Qt.PointingHandCursor)
         self._btn_up.setStyleSheet(btn_style)
         self._btn_up.clicked.connect(self._increment)
@@ -193,6 +484,7 @@ class StyledSpinBox(QWidget):
         layout.addWidget(self._btn_down)
         layout.addWidget(self._edit)
         layout.addWidget(self._btn_up)
+        layout.addStretch(1)
 
         self._apply_edit_width()
 
@@ -202,7 +494,7 @@ class StyledSpinBox(QWidget):
         widest = lo_txt if len(lo_txt) > len(hi_txt) else hi_txt
         fm = self._edit.fontMetrics()
         text_w = fm.horizontalAdvance(widest)
-        self._edit.setFixedWidth(max(int(text_w + 22), 56))
+        self._edit.setFixedWidth(max(int(text_w + 28), 64))
 
     def _increment(self):
         self._set_value(min(self._value + self._single_step, self._max_val))
@@ -224,7 +516,11 @@ class StyledSpinBox(QWidget):
             self._edit.setText(str(self._value))
 
     def setValue(self, val):
-        self._set_value(max(self._min_val, min(self._max_val, val)))
+        val = max(self._min_val, min(self._max_val, val))
+        if val == self._value:
+            self._edit.setText(str(val))
+        else:
+            self._set_value(val)
 
     def value(self):
         return self._value
@@ -251,41 +547,26 @@ class StyledDoubleSpinBox(QWidget):
         self._single_step = 1.0
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(2, 2, 2, 2)
-        layout.setSpacing(2)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
 
-        btn_style = f"""
-            QPushButton {{
-                background-color: transparent; color: {C['text_secondary']}; border: none;
-                border-radius: 6px; font-size: 16px; font-weight: bold; padding: 0; line-height: 1;
-            }}
-            QPushButton:hover {{
-                background-color: {C['border_light']}; color: {C['accent']};
-            }}
-        """
-        self._btn_down = QPushButton("−")
-        self._btn_down.setFixedSize(24, 28)
+        btn_style = _spin_button_qss()
+        self._btn_down = QPushButton("−", self)
+        self._btn_down.setFixedSize(26, 30)
         self._btn_down.setCursor(Qt.PointingHandCursor)
         self._btn_down.setStyleSheet(btn_style)
         self._btn_down.clicked.connect(self._decrement)
 
-        self._edit = QLineEdit()
+        self._edit = QLineEdit(self)
         self._edit.setAlignment(Qt.AlignCenter)
         self._edit.setMaxLength(12)
         self._edit.setText(str(self._value))
-        self._edit.setStyleSheet(f"""
-            QLineEdit {{
-                background-color: {C['bg_input']}; color: {C['text_primary']};
-                border: 1px solid {C['border']}; border-radius: 6px;
-                padding: 2px 4px; font-size: 12px;
-                font-family: 'Microsoft YaHei UI', 'Segoe UI', sans-serif;
-            }}
-            QLineEdit:focus {{ border: 1px solid {C['border_focus']}; }}
-        """)
+        self._edit.setStyleSheet(_spin_edit_qss())
         self._edit.returnPressed.connect(self._commit_value)
+        self._edit.editingFinished.connect(self._commit_value)
 
-        self._btn_up = QPushButton("+")
-        self._btn_up.setFixedSize(24, 28)
+        self._btn_up = QPushButton("+", self)
+        self._btn_up.setFixedSize(26, 30)
         self._btn_up.setCursor(Qt.PointingHandCursor)
         self._btn_up.setStyleSheet(btn_style)
         self._btn_up.clicked.connect(self._increment)
@@ -293,6 +574,7 @@ class StyledDoubleSpinBox(QWidget):
         layout.addWidget(self._btn_down)
         layout.addWidget(self._edit)
         layout.addWidget(self._btn_up)
+        layout.addStretch(1)
 
         self._apply_edit_width()
 
@@ -304,7 +586,7 @@ class StyledDoubleSpinBox(QWidget):
         widest = lo_txt if len(lo_txt) > len(hi_txt) else hi_txt
         fm = self._edit.fontMetrics()
         text_w = fm.horizontalAdvance(widest)
-        self._edit.setFixedWidth(max(int(text_w + 22), 56))
+        self._edit.setFixedWidth(max(int(text_w + 28), 64))
 
     def _increment(self):
         self._set_value(min(self._value + self._single_step, self._max_val))
@@ -326,7 +608,11 @@ class StyledDoubleSpinBox(QWidget):
             self._edit.setText(str(self._value))
 
     def setValue(self, val):
-        self._set_value(max(self._min_val, min(self._max_val, val)))
+        val = max(self._min_val, min(self._max_val, val))
+        if val == self._value:
+            self._edit.setText(f"{val:g}")
+        else:
+            self._set_value(val)
 
     def value(self):
         return self._value
@@ -349,60 +635,108 @@ class StyledComboBox(QWidget):
         super().__init__(parent)
         self._items = []
         self._current_index = -1
+        self._is_open = False
+
+        self.setObjectName("styledCombo")
+        self.setAttribute(Qt.WA_StyledBackground, True)
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
         self._display = QLabel("—")
-        self._display.setStyleSheet(f"""
-            QLabel {{
-                background-color: {C['bg_input']}; color: {C['text_primary']};
-                border: 1px solid {C['border']};
-                border-top-left-radius: 6px; border-bottom-left-radius: 6px;
-                padding: 4px 10px; font-size: 12px;
-                font-family: 'Microsoft YaHei UI', 'Segoe UI', sans-serif;
-            }}
-        """)
+        self._display.setObjectName("comboDisplay")
         self._display.setAlignment(Qt.AlignVCenter)
         layout.addWidget(self._display, stretch=1)
 
         self._arrow_btn = QPushButton("▼")
-        self._arrow_btn.setFixedSize(28, 30)
+        self._arrow_btn.setObjectName("comboArrow")
+        self._arrow_btn.setFixedSize(32, 34)
         self._arrow_btn.setCursor(Qt.PointingHandCursor)
-        self._arrow_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: transparent; color: {C['text_secondary']};
-                border: 1px solid {C['border']};
-                border-top-right-radius: 6px; border-bottom-right-radius: 6px;
-                font-size: 12px; padding: 0;
-            }}
-            QPushButton:hover {{
-                background-color: {C['border_light']}; color: {C['accent']};
-            }}
-        """)
         self._arrow_btn.clicked.connect(self._toggle_popup)
         layout.addWidget(self._arrow_btn)
 
+        self.setStyleSheet(f"""
+            #styledCombo {{
+                background-color: {C['bg_input']};
+                border: 1px solid {C['border']};
+                border-radius: {RADIUS_INPUT}px;
+            }}
+            #styledCombo:hover {{ border-color: {C['border_hover']}; }}
+            #styledCombo[open="true"] {{ border-color: {C['border_focus']}; }}
+            #styledCombo:disabled {{
+                background-color: {C['bg_panel']};
+                border-color: {C['border_light']};
+            }}
+            QLabel#comboDisplay {{
+                background: transparent;
+                border: none;
+                color: {C['text_primary']};
+                padding: 8px 8px 8px 14px;
+                font-size: 13px;
+                font-family: {FONT_SANS};
+            }}
+            QLabel#comboDisplay:disabled {{ color: {C['text_disabled']}; }}
+            QPushButton#comboArrow {{
+                background: transparent;
+                color: {C['text_secondary']};
+                border: 1px solid transparent;
+                border-radius: {RADIUS_SM}px;
+                font-size: 12px;
+                padding: 0;
+                font-family: {FONT_SANS};
+            }}
+            QPushButton#comboArrow:focus {{ border-color: {C['border_focus']}; }}
+            QPushButton#comboArrow:hover {{
+                background-color: {C['bg_item_hover']};
+                color: {C['text_primary']};
+            }}
+            QPushButton#comboArrow:pressed {{
+                background-color: {C['bg_pressed']};
+                color: {C['accent_text']};
+            }}
+            QPushButton#comboArrow:disabled {{ color: {C['text_disabled']}; }}
+        """)
+
         self._popup = QFrame(None, Qt.Popup | Qt.FramelessWindowHint)
-        self._popup.setWindowFlags(Qt.Popup | Qt.FramelessWindowHint)
-        self._popup.setStyleSheet(f"QFrame {{ background-color: {C['bg_card']}; border: 1px solid {C['border']}; border-radius: {RADIUS_CARD}px; }}")
+        self._popup.setObjectName("comboPopup")
+        self._popup.setAttribute(Qt.WA_TranslucentBackground, True)
+        self._popup.setStyleSheet(
+            f"QFrame#comboPopup {{ background: transparent; border: none; }}"
+        )
+        self._popup.installEventFilter(self)
         pl = QVBoxLayout(self._popup)
-        pl.setContentsMargins(2, 2, 2, 2)
+        pl.setContentsMargins(0, 0, 0, 0)
         pl.setSpacing(0)
 
         self._list_widget = QListWidget()
+        self._list_widget.setObjectName("comboList")
         self._list_widget.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._list_widget.setStyleSheet(f"""
-            QListWidget {{
-                background-color: {C['bg_card']}; color: {C['text_primary']};
-                border: none; font-size: 12px;
-                font-family: 'Microsoft YaHei UI', 'Segoe UI', sans-serif;
-                padding: 2px;
+            QListWidget#comboList {{
+                background-color: {C['bg_popup']};
+                color: {C['text_primary']};
+                border: 1px solid {C['border']};
+                border-radius: {RADIUS_LG}px;
+                padding: {SPACING_1}px;
+                font-size: 13px;
+                font-family: {FONT_SANS};
+                outline: none;
             }}
-            QListWidget::item {{ min-height: 28px; padding: 2px 10px; border-radius: 4px; margin: 1px 4px; }}
-            QListWidget::item:selected {{ background-color: {C['accent']}; color: #fff; }}
-            QListWidget::item:hover:!selected {{ background-color: {C['bg_input']}; color: {C['text_primary']}; }}
+            QListWidget#comboList::item {{
+                min-height: 30px;
+                padding: 8px 12px;
+                border-radius: {RADIUS_INPUT}px;
+            }}
+            QListWidget#comboList::item:selected {{
+                background-color: {C['accent']};
+                color: {C['on_accent']};
+            }}
+            QListWidget#comboList::item:hover:!selected {{
+                background-color: {C['bg_item_hover']};
+                color: {C['text_primary']};
+            }}
+            QListWidget#comboList::item:disabled {{ color: {C['text_muted']}; }}
         """)
         self._list_widget.currentRowChanged.connect(self._on_select)
         pl.addWidget(self._list_widget)
@@ -411,7 +745,18 @@ class StyledComboBox(QWidget):
         self._anim.setDuration(120)
         self._anim.setStartValue(0.0)
         self._anim.setEndValue(1.0)
-        self._is_open = False
+
+    def _set_open_property(self, is_open):
+        self.setProperty("open", is_open)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self.update()
+
+    def eventFilter(self, obj, event):
+        if obj is self._popup and event.type() in (QEvent.Hide, QEvent.Close):
+            self._is_open = False
+            self._set_open_property(False)
+        return super().eventFilter(obj, event)
 
     def addItems(self, items):
         self._items = list(items)
@@ -449,7 +794,8 @@ class StyledComboBox(QWidget):
         ih = self._list_widget.sizeHintForRow(0) + 4
         v = min(len(self._items), 5)
         ph = v * ih + 8
-        self._popup.resize(self._display.width() + 28, ph)
+        list_w = self._list_widget.sizeHintForColumn(0) + 28
+        self._popup.resize(max(self._display.width() + 28, list_w), ph)
 
         x, y = pos.x(), pos.y()
         if x + self._popup.width() > scr.right():
@@ -463,11 +809,13 @@ class StyledComboBox(QWidget):
         self._popup.setWindowOpacity(0.0)
         self._anim.start()
         self._is_open = True
+        self._set_open_property(True)
         self._list_widget.setFocus(Qt.PopupFocusReason)
 
     def _close_popup(self):
         self._popup.hide()
         self._is_open = False
+        self._set_open_property(False)
 
     def _on_select(self, row):
         if 0 <= row < len(self._items):
@@ -489,44 +837,64 @@ class StyledButton(QPushButton):
     def __init__(self, text, bg_color=C["bg_card"], hover_color=None, radius=RADIUS_BTN, font_size=13, parent=None):
         super().__init__(text, parent)
         self.setCursor(Qt.PointingHandCursor)
-        hc = hover_color or bg_color
-        self.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {bg_color}; color: {C["text_primary"]}; border: none;
-                border-radius: {radius}px; font-size: {font_size}px; font-weight: bold;
-                padding: 8px 20px; font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
-                border-bottom: 2px solid rgba(0,0,0,0.3);
-            }}
-            QPushButton:hover {{ background-color: {hc}; }}
-            QPushButton:pressed {{ background-color: {bg_color}; opacity: 0.9; border-bottom: 1px solid rgba(0,0,0,0.3); }}
-            QPushButton:disabled {{ background-color: {C["border_light"]}; color: {C["text_muted"]}; border-bottom: 2px solid transparent; }}
-        """)
+        # 保留旧位置参数以兼容既有调用；外观统一使用设计系统令牌
+        self.setStyleSheet(button_qss(
+            bg=C["btn_bg"], fg=C["text_primary"], border=C["btn_border"],
+            hover_bg=C["btn_hover"], hover_border=C["btn_hover_border"],
+            pressed_bg=C["btn_pressed"], pressed_border=C["btn_pressed_border"],
+            focus_border=C["border_focus"],
+        ))
 
 
 class AccentButton(StyledButton):
     def __init__(self, text, parent=None):
-        super().__init__(text, C["accent"], C["accent_hover"], parent=parent)
+        super().__init__(text, parent=parent)
+        self.setStyleSheet(button_qss(
+            bg=C["accent"], fg=C["on_accent"], border=C["accent"],
+            hover_bg=C["accent_hover"], hover_border=C["accent_hover"],
+            pressed_bg=C["accent_pressed"], pressed_border=C["accent_pressed"],
+            focus_border=C["accent_focus"], font_weight=600,
+        ))
 
 
 class SuccessButton(StyledButton):
     def __init__(self, text, parent=None):
-        super().__init__(text, "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #239b56, stop:1 #2ecc71)", "#27ae60", parent=parent)
+        super().__init__(text, parent=parent)
+        self.setStyleSheet(button_qss(
+            bg=C["success_bg"], fg=C["on_accent"], border=C["success_hover"],
+            hover_bg=C["success_hover"], hover_border=C["success"],
+            pressed_bg=C["success_pressed"], pressed_border=C["success_pressed"],
+            focus_border=C["accent_focus"], font_weight=600,
+        ))
 
 
 class DangerButton(StyledButton):
     def __init__(self, text, parent=None):
-        super().__init__(text, "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #c0392b, stop:1 #e74c3c)", "#e74c3c", parent=parent)
+        super().__init__(text, parent=parent)
+        self.setStyleSheet(button_qss(
+            bg=C["danger_bg"], fg=C["danger_fg"], border=C["danger_hover"],
+            hover_bg=C["danger_hover"], hover_border=C["danger"],
+            pressed_bg=C["danger_pressed"], pressed_border=C["danger_pressed"],
+            focus_border=C["accent_focus"], font_weight=600,
+        ))
 
 
 class ThinProgressBar(QProgressBar):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedHeight(6)
+        self.setFixedHeight(4)
         self.setTextVisible(False)
         self.setValue(0)
         self.setStyleSheet(f"""
-            QProgressBar {{ background-color: {C["border_light"]}; border: none; border-radius: 3px; }}
-            QProgressBar::chunk {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {C["accent"]}, stop:1 {C["purple"]}); border-radius: 3px; }}
+            QProgressBar {{
+                background-color: {C['border_light']};
+                border: none;
+                border-radius: {RADIUS_XS}px;
+            }}
+            QProgressBar::chunk {{
+                background-color: {C['accent']};
+                border-radius: {RADIUS_XS}px;
+            }}
         """)
 
 
@@ -549,39 +917,110 @@ class StatusDot(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.setPen(Qt.NoPen)
+        if self.status != "idle":
+            glow = QColor(self.color)
+            glow.setAlpha(48)
+            p.setBrush(glow)
+            p.drawEllipse(0, 0, 10, 10)
         p.setBrush(QColor(self.color))
-        p.drawEllipse(1, 1, 8, 8)
+        p.drawEllipse(2, 2, 6, 6)
 
 
 class LogViewer(QTextEdit):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setReadOnly(True)
-        self.setFont(QFont("Consolas", 10))
+        font = QFont()
+        font.setFamilies(["JetBrains Mono", "Consolas", "monospace"])
+        font.setPixelSize(12)
+        self.setFont(font)
         self.setStyleSheet(f"""
             QTextEdit {{
-                background-color: {C["bg"]}; color: {C["text_secondary"]};
-                border: 1px solid {C["border_light"]}; border-radius: {RADIUS_INPUT}px;
-                padding: 10px 14px; line-height: 1.6;
+                background-color: {C['bg_log']};
+                color: {C['text_log']};
+                border: 1px solid {C['border_light']};
+                border-radius: {RADIUS_LG}px;
+                padding: 12px 14px;
+                font-family: {FONT_MONO};
+                font-size: 12px;
+                selection-background-color: {C['accent']};
+                selection-color: {C['on_accent']};
+            }}
+            QTextEdit:hover {{ border-color: {C['border_hover']}; }}
+            QTextEdit:focus {{ border-color: {C['border_hover']}; }}
+            QTextEdit:disabled {{
+                background-color: {C['bg_sidebar']};
+                color: {C['text_disabled']};
+                border-color: {C['border_light']};
             }}
         """)
 
+    @staticmethod
+    def _line_color(msg):
+        stripped = msg.lstrip()
+        if stripped.startswith(("[ERR]", "[ERROR]")):
+            return C["danger"]
+        if stripped.startswith("[WARN]"):
+            return C["warning"]
+        if stripped.startswith(("[OK]", "[DONE]")):
+            return C["success"]
+        if stripped.startswith("[STOP]"):
+            return C["text_secondary"]
+        return C["text_log"]
+
     def append_log(self, msg):
-        self.append(msg)
+        text = "" if msg is None else str(msg)
+        color = self._line_color(text)
+        lines = text.split("\n")
+        cursor = QTextCursor(self.document())
+        cursor.movePosition(QTextCursor.End)
+        doc_empty = (
+            self.document().blockCount() == 1
+            and not self.document().firstBlock().text()
+        )
+        for idx, line in enumerate(lines):
+            if idx > 0 or not doc_empty:
+                cursor.insertBlock()
+            char_fmt = QTextCharFormat()
+            char_fmt.setForeground(QColor(color))
+            # 普通行先复位当前字符格式，避免继承上一行的彩色；
+            # 存在选区时跳过，防止 setCurrentCharFormat 改写已选文本的着色
+            if not self.textCursor().hasSelection():
+                self.setCurrentCharFormat(char_fmt)
+            cursor.setCharFormat(char_fmt)
+            escaped = html.escape(line)
+            leading = len(escaped) - len(escaped.lstrip(" "))
+            if leading:
+                escaped = "&nbsp;" * leading + escaped[leading:]
+            cursor.insertHtml(
+                f'<span style="color: {color}; white-space: pre-wrap;">{escaped}</span>'
+            )
+            block_fmt = QTextBlockFormat()
+            block_fmt.setLineHeight(155.0, QTextBlockFormat.ProportionalHeight.value)
+            cursor.setBlockFormat(block_fmt)
         sb = self.verticalScrollBar()
         sb.setValue(sb.maximum())
 
 
 class PreviewImage(QLabel):
-    """视频预览占位图。"""
+    """输入预览占位图（视频中间帧或图片集中间图片）。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMinimumSize(360, 260)
         self.setMaximumSize(560, 380)
         self.setAlignment(Qt.AlignCenter)
-        self.setStyleSheet(f"QLabel {{ background-color: {C['bg']}; border: 2px dashed {C['border_light']}; border-radius: {RADIUS_CARD}px; color: {C['text_muted']}; font-size: 13px; }}")
-        self.setText("📷  选择视频以预览")
+        self.setStyleSheet(f"""
+            QLabel {{
+                background-color: {C['bg']};
+                border: 1px solid {C['border_light']};
+                border-radius: {RADIUS_LG}px;
+                color: {C['text_muted']};
+                font-size: 13px;
+                font-family: {FONT_SANS};
+            }}
+        """)
+        self.setText("选择视频或图片集以预览")
 
     def set_image(self, img):
         if len(img.shape) == 2:
@@ -603,33 +1042,51 @@ class LossCurvePage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 16, 20, 16)
-        layout.setSpacing(14)
+        layout.setContentsMargins(22, 18, 22, 18)
+        layout.setSpacing(SPACING_3)
 
-        layout.addWidget(StyledLabel("📈 损失曲线", font_size=14, bold=True, color=C["title"]))
+        layout.addWidget(StyledLabel("损失曲线", font_size=14, bold=True, color=C["title"]))
 
         fc = RoundedCard()
         fl = QVBoxLayout(fc)
-        fl.setContentsMargins(16, 14, 16, 14)
-        fl.setSpacing(10)
-        fl.addWidget(StyledLabel("本轮每帧损失", font_size=12, bold=True, color=C["text_secondary"]))
+        fl.setContentsMargins(18, 16, 18, 16)
+        fl.setSpacing(SPACING_3)
+        fl.addWidget(StyledLabel("本轮每帧损失", font_size=12, bold=True, color=C["text_primary"]))
         self.frame_image = QLabel()
         self.frame_image.setAlignment(Qt.AlignCenter)
         self.frame_image.setMinimumHeight(240)
-        self.frame_image.setStyleSheet(f"background-color: {C['bg']}; border: 1px solid {C['border_light']}; border-radius: {RADIUS_CARD}px; color: {C['text_muted']};")
+        self.frame_image.setStyleSheet(f"""
+            QLabel {{
+                background-color: {C['bg']};
+                border: 1px solid {C['border_light']};
+                border-radius: {RADIUS_LG}px;
+                color: {C['text_muted']};
+                font-size: 13px;
+                font-family: {FONT_SANS};
+            }}
+        """)
         self.frame_image.setText("暂无数据")
         fl.addWidget(self.frame_image, stretch=1)
         layout.addWidget(fc, stretch=1)
 
         ec = RoundedCard()
         el = QVBoxLayout(ec)
-        el.setContentsMargins(16, 14, 16, 14)
-        el.setSpacing(10)
-        el.addWidget(StyledLabel("每轮平均损失", font_size=12, bold=True, color=C["text_secondary"]))
+        el.setContentsMargins(18, 16, 18, 16)
+        el.setSpacing(SPACING_3)
+        el.addWidget(StyledLabel("每轮平均损失", font_size=12, bold=True, color=C["text_primary"]))
         self.epoch_image = QLabel()
         self.epoch_image.setAlignment(Qt.AlignCenter)
         self.epoch_image.setMinimumHeight(240)
-        self.epoch_image.setStyleSheet(f"background-color: {C['bg']}; border: 1px solid {C['border_light']}; border-radius: {RADIUS_CARD}px; color: {C['text_muted']};")
+        self.epoch_image.setStyleSheet(f"""
+            QLabel {{
+                background-color: {C['bg']};
+                border: 1px solid {C['border_light']};
+                border-radius: {RADIUS_LG}px;
+                color: {C['text_muted']};
+                font-size: 13px;
+                font-family: {FONT_SANS};
+            }}
+        """)
         self.epoch_image.setText("暂无数据")
         el.addWidget(self.epoch_image, stretch=1)
         layout.addWidget(ec, stretch=1)
@@ -637,17 +1094,19 @@ class LossCurvePage(QWidget):
         self._mpl_style = {
             "figure.facecolor": C["bg"],
             "axes.facecolor": C["bg"],
-            "axes.edgecolor": C["border"],
-            "axes.labelcolor": C["text_secondary"],
-            "xtick.color": C["text_muted"],
-            "ytick.color": C["text_muted"],
-            "grid.color": C["border"],
-            "grid.alpha": 0.5,
+            "grid.color": C["border_light"],
+            "grid.alpha": 0.9,
             "grid.linestyle": "--",
             "grid.linewidth": 0.6,
+            "axes.edgecolor": C["border"],
+            "axes.labelcolor": C["text_secondary"],
+            "axes.titlecolor": C["title"],
+            "text.color": C["text_secondary"],
+            "xtick.color": C["text_muted"],
+            "ytick.color": C["text_muted"],
             "font.family": "sans-serif",
             "font.sans-serif": ["Microsoft YaHei UI", "Segoe UI", "DejaVu Sans"],
-            "font.size": 10,
+            "font.size": 11,
             "lines.linewidth": 2.2,
             "lines.markersize": 4,
         }
@@ -667,7 +1126,7 @@ class LossCurvePage(QWidget):
             ax.spines["right"].set_visible(False)
 
             if not losses:
-                ax.text(0.5, 0.5, "暂无数据", transform=ax.transAxes, ha="center", va="center", color=C["text_muted"], fontsize=12)
+                ax.text(0.5, 0.5, "暂无数据", transform=ax.transAxes, ha="center", va="center", color=C["text_muted"], fontsize=13)
             else:
                 xs = [l[1] for l in losses]
                 ys = [l[2] for l in losses]
@@ -677,12 +1136,15 @@ class LossCurvePage(QWidget):
                     ys_s = ys[::step]
                 else:
                     xs_s, ys_s = xs, ys
-                ax.plot(xs_s, ys_s, color="#3498db", linewidth=2.0, alpha=0.9, marker=".", markersize=2, markeredgewidth=0)
-                ax.fill_between(xs_s, ys_s, alpha=0.15, color="#3498db")
-                ax.set_xlabel("帧索引", color=C["text_secondary"], fontsize=11, labelpad=8)
-                ax.set_ylabel("损失值", color=C["text_secondary"], fontsize=11, labelpad=8)
-                ax.set_title(f"当前轮次帧损失 · {len(losses)} 帧", color=C["title"], fontsize=13, pad=12)
-                ax.grid(True, linestyle="--", linewidth=0.6, alpha=0.5)
+                ax.plot(xs_s, ys_s, color=C["accent"], linewidth=2.0, alpha=0.9, marker=".", markersize=2, markeredgewidth=0)
+                ax.fill_between(xs_s, ys_s, alpha=0.15, color=C["accent"])
+                ax.set_xlabel("帧索引", color=C["text_secondary"], fontsize=12, labelpad=8)
+                ax.set_ylabel("损失值", color=C["text_secondary"], fontsize=12, labelpad=8)
+                ax.set_title(f"当前轮次帧损失 · {len(losses)} 帧", color=C["title"], fontsize=14, pad=12)
+                ax.xaxis.set_major_locator(MaxNLocator(integer=True))
+                if len(xs_s) == 1:
+                    ax.set_xticks([int(xs_s[0])])
+                ax.grid(True, color=C["border_light"], linestyle="--", linewidth=0.6, alpha=0.9)
                 if ys:
                     ax.set_ylim(max(0, np.min(ys) * 0.9), np.percentile(ys, 98) * 1.1)
 
@@ -699,21 +1161,66 @@ class LossCurvePage(QWidget):
             ax.spines["right"].set_visible(False)
 
             if not losses:
-                ax.text(0.5, 0.5, "暂无数据", transform=ax.transAxes, ha="center", va="center", color=C["text_muted"], fontsize=12)
+                ax.text(0.5, 0.5, "暂无数据", transform=ax.transAxes, ha="center", va="center", color=C["text_muted"], fontsize=13)
             else:
                 epochs = [l[0] for l in losses]
                 values = [l[1] for l in losses]
-                ax.plot(epochs, values, color="#9b59b6", linewidth=2.4, alpha=0.9, marker="o", markersize=6, markeredgewidth=0, markerfacecolor="#b388ff")
-                ax.fill_between(epochs, values, alpha=0.12, color="#9b59b6")
-                ax.set_xlabel("训练轮次", color=C["text_secondary"], fontsize=11, labelpad=8)
-                ax.set_ylabel("平均损失", color=C["text_secondary"], fontsize=11, labelpad=8)
-                ax.set_title(f"轮次平均损失 · {len(epochs)} 轮", color=C["title"], fontsize=13, pad=12)
-                ax.grid(True, linestyle="--", linewidth=0.6, alpha=0.5)
+                ax.plot(epochs, values, color=C["accent"], linewidth=2.4, alpha=0.9, marker="o", markersize=6, markeredgewidth=0, markerfacecolor=C["accent_hover"])
+                ax.fill_between(epochs, values, alpha=0.12, color=C["accent"])
+                ax.set_xlabel("训练轮次", color=C["text_secondary"], fontsize=12, labelpad=8)
+                ax.set_ylabel("平均损失", color=C["text_secondary"], fontsize=12, labelpad=8)
+                ax.set_title(f"轮次平均损失 · {len(epochs)} 轮", color=C["title"], fontsize=14, pad=12)
+                ax.xaxis.set_major_locator(MaxNLocator(integer=True))
+                if len(epochs) == 1:
+                    ax.set_xticks([int(epochs[0])])
+                ax.grid(True, color=C["border_light"], linestyle="--", linewidth=0.6, alpha=0.9)
                 if values:
-                    for i in range(max(0, len(values) - 5), len(values)):
-                        ax.annotate(f"{values[i]:.4f}", (epochs[i], values[i]), textcoords="offset points", xytext=(0, 14),
-                                    ha='center', fontsize=8, color=C["text_muted"],
-                                    arrowprops=dict(arrowstyle="-", color=C["border_light"], lw=0.6))
+                    # 点数不多时全部标数值，否则仅标最近 5 个；按水平间距自动分层避免重叠。
+                    dpi = 150
+                    axes_w_px = 0.90 * fig.get_figwidth() * dpi
+                    axes_h_px = 0.82 * fig.get_figheight() * dpi
+                    n = len(values)
+                    ann_font = 9
+                    label_chars = max(len(f"{v:.4f}") for v in values)
+                    label_w_px = ann_font * dpi / 72.0 * 0.60 * label_chars
+                    min_gap = label_w_px * 1.15
+                    if n >= 2 and epochs[-1] != epochs[-2]:
+                        px_per_pt = (axes_w_px * (epochs[-1] - epochs[-2])
+                                     / (max(epochs[-1] - epochs[0], 1e-9) * 1.1))
+                    else:
+                        px_per_pt = axes_w_px
+                    rows_all = max(1, math.ceil(min_gap / max(px_per_pt, 1e-9)))
+                    if n <= 30 and rows_all <= 3:
+                        rows = rows_all
+                        shown = list(range(n))
+                    else:
+                        n_show = min(5, n)
+                        rows = 1
+                        while rows < 3 and n_show > rows and rows * px_per_pt < min_gap:
+                            rows += 1
+                        if n_show > rows and rows * px_per_pt < min_gap:
+                            n_show = min(3, n)
+                            rows = 3 if n_show >= 3 else n_show
+                        shown = [n - 1 - k for k in range(n_show)]
+
+                    lo, hi = min(values), max(values)
+                    span = max(hi - lo, abs(hi) * 0.05, 1e-6)
+                    lower = max(0.0, lo - span * 0.6)
+                    head_px = (14 + (rows - 1) * 18) * (dpi / 72.0) + ann_font * (dpi / 72.0) + 8
+                    head_frac = min(0.45, head_px / axes_h_px)
+                    upper = hi + max(hi - lower, 1e-9) * head_frac / max(1e-6, 1.0 - head_frac)
+                    ax.set_ylim(lower, upper)
+
+                    for k, idx in enumerate(shown):
+                        level = k % rows
+                        ax.annotate(
+                            f"{values[idx]:.4f}", (epochs[idx], values[idx]),
+                            textcoords="offset points",
+                            xytext=(0, 14 + level * 18),
+                            ha="center", va="bottom", fontsize=ann_font,
+                            color=C["text_secondary"],
+                            arrowprops=dict(arrowstyle="-", color=C["text_muted"], lw=0.7),
+                        )
 
             fig.tight_layout()
             self._set_pixmap(self.epoch_image, fig)
@@ -743,6 +1250,7 @@ class PipelineWorker(QThread):
     finished_signal = Signal(bool, str)
     frame_paths_signal = Signal(list)
     loss_signal = Signal(dict)
+    render_config_signal = Signal(object)
 
     def __init__(self, config: Dict[str, Any]):
         super().__init__()
@@ -783,7 +1291,7 @@ class PipelineWorker(QThread):
             self._run_pipeline()
         except Exception as e:
             import traceback
-            self._log(f"错误: {e}")
+            self._log(f"[ERR] {e}")
             self._log(traceback.format_exc())
             self.finished_signal.emit(False, str(e))
 
@@ -792,6 +1300,10 @@ class PipelineWorker(QThread):
         workdir = Path(c["workdir"])
         frame_dir = workdir / "frames"
         poses_dir = workdir / "poses"
+        input_mode = c.get("input_mode") or (
+            "images" if c.get("images_dir") else "video"
+        )
+        is_images = input_mode == "images"
 
         # ---- 缓存存在性判定 ----
         # has_poses 必须同时具备 intrinsics / poses / sparse_points 三件套，
@@ -810,12 +1322,34 @@ class PipelineWorker(QThread):
         has_training_state = (workdir / "training_state.pt").exists()
         can_resume = has_frames and has_poses and has_gaussians
 
-        # 步骤 1：提取帧
-        self._log("[1/5] 正在提取视频帧...")
-        self._set_progress(0, "正在提取视频帧...")
+        # 步骤 1：提取视频帧 / 整理图片集
+        if is_images:
+            self._log("[1/5] 正在整理图片集帧...")
+            self._set_progress(0, "正在整理图片集...")
+        else:
+            self._log("[1/5] 正在提取视频帧...")
+            self._set_progress(0, "正在提取视频帧...")
 
         import json as _json
         meta_path = workdir / "frame_meta.json"
+
+        if is_images:
+            _input_meta = build_frame_meta(
+                images_dir=c["images_dir"],
+                scale=c["scale"],
+                max_frames=c["max_frames"],
+                feature_type=c.get("feature_type", "orb"),
+            )
+        else:
+            _input_meta = build_frame_meta(
+                video_path=c["video"],
+                scale=c["scale"],
+                fps=c["fps"],
+                sampling_mode=c["sampling_mode"],
+                min_frames=c["min_frames"],
+                max_frames=c["max_frames"],
+                feature_type=c.get("feature_type", "orb"),
+            )
 
         if has_frames and meta_path.exists():
             try:
@@ -823,41 +1357,18 @@ class PipelineWorker(QThread):
             except Exception:
                 _old_meta = {}
 
-            _mismatch_reasons = []
-            _old_video = _old_meta.get("video")
-            _old_scale = _old_meta.get("scale")
-            _old_fps = _old_meta.get("fps")
-            _old_sampling = _old_meta.get("sampling_mode")
-            _old_feature = _old_meta.get("feature_type")
-
-            if _old_video is not None and os.path.abspath(str(_old_video)) != os.path.abspath(c["video"]):
-                _mismatch_reasons.append(
-                    f"video {os.path.basename(str(_old_video))} → {os.path.basename(c['video'])}"
-                )
-            if _old_scale is not None and abs(float(_old_scale) - float(c["scale"])) >= 1e-6:
-                _mismatch_reasons.append(f"scale {_old_scale} → {c['scale']:.2f}")
-            if _old_fps is not None and abs(float(_old_fps) - float(c["fps"])) >= 1e-6:
-                _mismatch_reasons.append(f"fps {_old_fps} → {c['fps']}")
-            if _old_sampling is not None and _old_sampling != c["sampling_mode"]:
-                _mismatch_reasons.append(
-                    f"sampling_mode {_old_sampling} → {c['sampling_mode']}"
-                )
-            if _old_feature is not None and _old_feature != c.get("feature_type", "orb"):
-                _mismatch_reasons.append(
-                    f"feature_type {_old_feature} → {c.get('feature_type', 'orb')}"
-                )
-
+            _mismatch_reasons = compare_frame_meta(_old_meta, _input_meta)
             if _mismatch_reasons:
                 self._log(
-                    f"  ⚠️  提取参数变化（{'; '.join(_mismatch_reasons)}），"
-                    f"重新提取帧并作废下游缓存（位姿 / 高斯 / 检查点）"
+                    f"  [WARN] 输入参数变化（{'; '.join(_mismatch_reasons)}），"
+                    f"重新准备帧并作废下游缓存（位姿 / 高斯 / 检查点）"
                 )
                 has_frames = False
                 has_poses = False
                 has_gaussians = False
                 has_training_state = False
                 can_resume = False
-                # 与提取参数强绑定的文件全部作废，避免误用
+                # 与输入强绑定的文件全部作废，避免误用
                 for _stale in (
                     workdir / "training_state.pt",
                     workdir / "best_training_state.pt",
@@ -865,45 +1376,105 @@ class PipelineWorker(QThread):
                     workdir / "intrinsics.npy",
                     workdir / "poses.npy",
                     workdir / "sparse_points.npy",
+                    workdir / "sparse_points.ply",
                 ):
                     try:
                         if _stale.exists():
                             _stale.unlink()
-                            self._log(f"  🗑  已删除过期文件 {_stale.name}")
+                            self._log(f"  [INFO] 已删除过期文件 {_stale.name}")
                     except OSError as _e:
-                        self._log(f"  ⚠️  无法删除过期文件 {_stale.name}: {_e}")
+                        self._log(f"  [WARN] 无法删除过期文件 {_stale.name}: {_e}")
         elif has_frames:
             self._log("  提示: 复用旧帧（无 frame_meta.json，未校验提取参数）")
 
         if has_frames:
             frame_paths = [p.strip() for p in (workdir / "frame_paths.txt").read_text().splitlines()]
-            self._log(f"  已加载 {len(frame_paths)} 帧（跳过提取）")
+            self._log(f"  已加载 {len(frame_paths)} 帧（跳过帧准备）")
         else:
-            smart_sampling = c["sampling_mode"] != "uniform"
-            two_stage = c["sampling_mode"] == "two-stage"
+            if is_images:
+                try:
+                    frame_paths = prepare_image_frames(
+                        image_dir=c["images_dir"],
+                        output_dir=str(frame_dir),
+                        scale=c["scale"],
+                        max_frames=c["max_frames"],
+                    )
+                except (ValueError, OSError) as e:
+                    self._log(f"  [ERR] 图片集准备失败: {e}")
+                    self.finished_signal.emit(False, f"图片集准备失败: {e}")
+                    return
+                self._log(f"  已从图片集准备 {len(frame_paths)} 帧")
+            else:
+                smart_sampling = c["sampling_mode"] != "uniform"
+                two_stage = c["sampling_mode"] == "two-stage"
 
-            frame_paths = extract_frames(
-                video_path=c["video"],
-                output_dir=str(frame_dir),
-                fps=c["fps"],
-                scale=c["scale"],
-                min_frames=c["min_frames"],
-                max_frames=c["max_frames"],
-                smart_sampling=smart_sampling,
-                two_stage=two_stage,
-                poses_output_dir=str(poses_dir / "coarse_poses") if two_stage else None,
-                optical_flow_method="farneback",
-                feature_type=c.get("feature_type", "orb"),
-            )
+                frame_paths = extract_frames(
+                    video_path=c["video"],
+                    output_dir=str(frame_dir),
+                    fps=c["fps"],
+                    scale=c["scale"],
+                    min_frames=c["min_frames"],
+                    max_frames=c["max_frames"],
+                    smart_sampling=smart_sampling,
+                    two_stage=two_stage,
+                    poses_output_dir=str(poses_dir / "coarse_poses") if two_stage else None,
+                    optical_flow_method="farneback",
+                    feature_type=c.get("feature_type", "orb"),
+                )
+                self._log(f"  已提取 {len(frame_paths)} 帧")
             (workdir / "frame_paths.txt").write_text("\n".join(frame_paths))
-            meta_path.write_text(_json.dumps({
-                "video": os.path.abspath(c["video"]),
-                "scale": c["scale"],
-                "fps": c["fps"],
-                "sampling_mode": c["sampling_mode"],
-                "feature_type": c.get("feature_type", "orb"),
-            }))
-            self._log(f"  已提取 {len(frame_paths)} 帧")
+            meta_path.write_text(_json.dumps(_input_meta))
+
+        # 位姿估计参数变化时作废位姿 / 高斯 / 检查点缓存（帧本身仍可复用）
+        _sfm_meta = build_sfm_meta(
+            pose_estimator=c.get("pose_estimator", "opencv"),
+            feature_type=c.get("feature_type", "orb"),
+            use_focal_guess=bool(c.get("use_focal_guess", False)),
+            enable_loop=bool(c.get("enable_loop", True)),
+            enable_pgo=bool(c.get("enable_pgo", True)),
+            enable_global_matching=bool(c.get("enable_global_matching", False)),
+            self_calibrate=bool(c.get("self_calibrate", True)),
+            self_calib_iter=bool(c.get("self_calib_iter", False)),
+            rot_edge_weight=c.get("rot_edge_weight", None),
+            pose_outlier_deg=c.get("pose_outlier_deg", None),
+            ba_threads=int(c.get("ba_threads", 1)),
+            feat_workers=c.get("feat_workers", None),
+            use_accel=bool(c.get("use_accel", True)),
+            pnp_probe=bool(c.get("pnp_probe", False)),
+        )
+        _sfm_meta_path = workdir / "sfm_meta.json"
+        _old_sfm_meta = None
+        if _sfm_meta_path.exists():
+            try:
+                _old_sfm_meta = _json.loads(_sfm_meta_path.read_text())
+            except Exception:
+                _old_sfm_meta = {}
+        _sfm_reasons = compare_sfm_meta(_old_sfm_meta, _sfm_meta)
+        if _sfm_reasons:
+            self._log(
+                f"  [WARN] SfM 参数变化（{'; '.join(_sfm_reasons)}），"
+                "作废下游缓存（位姿 / 高斯 / 检查点）"
+            )
+            has_poses = False
+            has_gaussians = False
+            has_training_state = False
+            can_resume = False
+            for _stale in (
+                workdir / "intrinsics.npy",
+                workdir / "poses.npy",
+                workdir / "sparse_points.npy",
+                workdir / "sparse_points.ply",
+                workdir / "gaussian_params.npz",
+                workdir / "training_state.pt",
+                workdir / "best_training_state.pt",
+            ):
+                try:
+                    if _stale.exists():
+                        _stale.unlink()
+                        self._log(f"  [INFO] 已删除过期文件 {_stale.name}")
+                except OSError as _e:
+                    self._log(f"  [WARN] 无法删除过期文件 {_stale.name}: {_e}")
+        _sfm_meta_path.write_text(_json.dumps(_sfm_meta, ensure_ascii=False))
 
         self.frame_paths_signal.emit(frame_paths)
 
@@ -911,8 +1482,7 @@ class PipelineWorker(QThread):
 
         # ---- 帧容器：按估算内存选 preload / LRU ----
         def _estimate_frame_mb(paths):
-            """粗略估算单帧 RGB uint8 内存占用（MB），与 LazyFrames LRU
-            缓存单位对齐（缓存 uint8，读取时才转 float32）。"""
+            """粗略估算单帧 RGB uint8 占用（MB），与 LazyFrames 缓存单位一致。"""
             try:
                 img = cv2.imread(paths[0], cv2.IMREAD_COLOR)
                 if img is None:
@@ -926,7 +1496,7 @@ class PipelineWorker(QThread):
         if _total_mb > 4096:
             _cache_n = min(512, max(128, len(frame_paths) // 2))
             frames = LazyFrames(frame_paths, preload=False, cache_size=_cache_n)
-            self._log(f"  ⚠️  帧缓存约 {_total_mb:.0f}MB > 4GB，启用 LRU 滑窗（{_cache_n} 帧上限）")
+            self._log(f"  [WARN] 帧缓存约 {_total_mb:.0f}MB > 4GB，启用 LRU 滑窗（{_cache_n} 帧上限）")
         else:
             frames = LazyFrames(frame_paths, preload=True)
             self._log(f"  帧缓存：全量预加载（约 {_total_mb:.0f}MB）")
@@ -984,7 +1554,12 @@ class PipelineWorker(QThread):
                     return
             else:
                 feature_type = c.get("feature_type", "orb")
-                label = "SIFT+E+EM-BA" if feature_type == "sift" else "ORB+E+EM-BA"
+                if feature_type == "rootsift":
+                    label = "RootSIFT（实验）+E+EM-BA"
+                elif feature_type == "sift":
+                    label = "SIFT+E+EM-BA"
+                else:
+                    label = "ORB+E+EM-BA"
                 self._log(f"  使用 {label} 进行位姿估算...")
                 try:
                     sfm_result = estimate_poses(
@@ -993,14 +1568,23 @@ class PipelineWorker(QThread):
                         feature_type=feature_type,
                         focal_guess=focal_guess,
                         aspect_ratio=1.0,
-                        # [B1]
+                        # 回环 / PGO 与新 SfM 参数
                         enable_loop=c.get("enable_loop", True),
                         enable_pgo=c.get("enable_pgo", True),
+                        enable_global_matching=bool(c.get("enable_global_matching", False)),
+                        self_calibrate=bool(c.get("self_calibrate", True)),
+                        self_calib_iter=bool(c.get("self_calib_iter", False)),
+                        rot_edge_weight=c.get("rot_edge_weight", None),
+                        pose_outlier_deg=c.get("pose_outlier_deg", None),
+                        ba_threads=int(c.get("ba_threads", 1)),
+                        feat_workers=c.get("feat_workers", None),
+                        use_accel=bool(c.get("use_accel", True)),
+                        pnp_probe=bool(c.get("pnp_probe", False)),
                     )
                     K = sfm_result.intrinsics.K
                     poses = sfm_result.poses
                     sparse_points = sfm_result.xyz
-                except RuntimeError as e:
+                except (RuntimeError, ValueError, FileNotFoundError, OSError) as e:
                     self._log(f"  [ERROR] 位姿估算失败: {e}")
                     self._log("  建议改用 COLMAP（--pose-estimator colmap），或更换素材（提高平移、减少纯旋转、增加纹理）。")
                     self.finished_signal.emit(False, f"位姿估算失败: {e}")
@@ -1015,7 +1599,7 @@ class PipelineWorker(QThread):
                     _n_lost = _st.get(FrameStatus.LOST, 0) + _st.get(FrameStatus.INVALID, 0)
                     if _n_lost > len(frame_paths) * 0.3:
                         self._log(
-                            f"  ⚠️  超过 30% 的帧丢失/无效（{_n_lost} / {len(frame_paths)}），"
+                            f"  [WARN] 超过 30% 的帧丢失/无效（{_n_lost} / {len(frame_paths)}），"
                             f"建议改用 COLMAP 或更换素材。"
                         )
 
@@ -1034,17 +1618,18 @@ class PipelineWorker(QThread):
         while len(poses) < len(frame_paths):
             poses.append(None)
         if sfm_result is not None and sfm_result.frame_status is not None:
-            _lost_or_invalid = sum(
-                1 for _st in sfm_result.frame_status
-                if _st in (FrameStatus.LOST, FrameStatus.INVALID)
+            _statuses = sfm_result.frame_status
+            valid_count = sum(
+                1 for _i, _p in enumerate(poses)
+                if _p is not None and _i < len(_statuses)
+                and _statuses[_i] not in (FrameStatus.LOST, FrameStatus.INVALID)
             )
-            valid_count = len(frame_paths) - _lost_or_invalid
         else:
             valid_count = sum(1 for p in poses if p is not None)
         self._log(f"  {valid_count} 个有效位姿 (共 {len(frame_paths)} 帧)")
 
         if valid_count < 3:
-            self._log("  错误: 有效位姿太少，请检查视频质量")
+            self._log("  [ERR] 有效位姿太少，请检查输入素材（视频/图片集）质量")
             self.finished_signal.emit(False, "有效位姿过少")
             return
 
@@ -1060,24 +1645,24 @@ class PipelineWorker(QThread):
                 required = ("positions", "scales", "opacities", "sh_coeffs", "rotations")
                 missing = [k for k in required if k not in params]
                 if missing:
-                    self._log(f"  ⚠️  gaussian_params.npz 缺少键 {missing}，重新初始化")
+                    self._log(f"  [WARN] gaussian_params.npz 缺少键 {missing}，重新初始化")
                     has_gaussians = False
                 else:
                     n_loaded = int(params["positions"].shape[0])
                     if n_loaded == 0:
                         # 早期版本可能写入空 npz，加载它会直接训练出空 PLY
-                        self._log("  ⚠️  gaussian_params.npz 为空（0 个高斯），删除并重新初始化")
+                        self._log("  [WARN] gaussian_params.npz 为空（0 个高斯），删除并重新初始化")
                         try:
                             gauss_init_file.unlink()
                         except OSError as e:
-                            self._log(f"  ⚠️  删除空 npz 失败: {e}")
+                            self._log(f"  [WARN] 删除空 npz 失败: {e}")
                         has_gaussians = False
                         can_resume = False
                     else:
                         gauss_init = {k: params[k] for k in required}
                         self._log(f"  已加载 {n_loaded} 个高斯（跳过初始化）")
             except Exception as e:
-                self._log(f"  ⚠️  读取 gaussian_params.npz 失败: {e}，重新初始化")
+                self._log(f"  [WARN] 读取 gaussian_params.npz 失败: {e}，重新初始化")
                 has_gaussians = False
 
         if gauss_init is None:
@@ -1115,7 +1700,7 @@ class PipelineWorker(QThread):
                 )
                 self._log(
                     "  可能原因：SfM 未产出有效点云，或点云被全部剔除。"
-                    "请检查视频质量，或改用 COLMAP 后端。"
+                    "请检查输入素材质量，或改用 COLMAP 后端。"
                 )
                 self.finished_signal.emit(False, "初始化高斯数为 0")
                 return
@@ -1137,12 +1722,32 @@ class PipelineWorker(QThread):
         gaussians.initialize_from_dict(gauss_init, device=c["device"])
 
         render_config = c["render_config"]
+        auto_cfg = auto_tune_config(
+            device=c["device"], image_width=w, image_height=h)
+        auto_cap = int(auto_cfg.max_gaussians)
+        auto_mode = bool(c.get("max_gaussians_auto", False))
+        if auto_mode:
+            # 以实际准备好的帧尺寸为准重新计算自动档位
+            render_config = auto_cfg
+        else:
+            requested_max = int(render_config.max_gaussians)
+            eff_max = min(requested_max, auto_cap)
+            render_config = replace(auto_cfg, max_gaussians=eff_max)
+            if eff_max != requested_max:
+                self._log(
+                    f"  [WARN] 手动高斯上限 {requested_max} 超过实际帧分辨率自动上限 "
+                    f"{auto_cap}，已按自动上限处理"
+                )
         self._log(
             f"  渲染配置：raster_chunk={render_config.raster_chunk} "
             f"radius_max={render_config.radius_max} "
             f"max_gaussians={render_config.max_gaussians} "
-            f"({render_config.source}, {render_config.hardware_gb:.1f}GB)"
+            f"({render_config.source}, {render_config.hardware_gb:.1f}GB, 帧 {w}x{h})"
         )
+        self.render_config_signal.emit({
+            "config": render_config, "auto_cap": auto_cap, "is_auto": auto_mode,
+            "width": int(w), "height": int(h),
+        })
 
         trainer = Trainer(
             gaussians=gaussians,
@@ -1161,7 +1766,7 @@ class PipelineWorker(QThread):
             use_amp=c.get("amp", False),
         )
 
-        # [A1] LOST / INVALID 帧不喂给训练
+        # LOST / INVALID 帧不喂给训练
         if sfm_result is not None and sfm_result.frame_status is not None:
             _statuses = sfm_result.frame_status
             train_poses = []
@@ -1240,12 +1845,21 @@ class PipelineWorker(QThread):
                     self._log(f"\n  [OOM] CUDA 显存不足")
                     self._log("  尝试降低高斯上限并修剪...")
                     current_n = trainer.gaussians.num_gaussians
-                    new_max = max(100000, trainer.adaptive_density.max_gaussians // 2)
+                    cur_max = int(trainer.adaptive_density.max_gaussians)
+                    new_max = max(10000, cur_max // 2)
+                    if new_max >= cur_max:
+                        new_max = max(10000, cur_max - 1) if cur_max > 10000 else cur_max
                     trainer.adaptive_density.max_gaussians = new_max
                     trainer.render_config = replace(trainer.render_config, max_gaussians=new_max)
                     trainer.adaptive_density.min_opacity = 0.05
                     n_pruned = trainer.adaptive_density.prune(enforce_cap=True)
+                    trainer.adaptive_density._cadence = 0
+                    trainer._oom_reduced_max_gaussians = int(new_max)
                     self._log(f"  已修剪 {n_pruned} 个高斯，当前 {current_n - n_pruned} 个，新上限 {new_max}")
+                    self.render_config_signal.emit({
+                        "config": trainer.render_config, "auto_cap": auto_cap,
+                        "is_auto": False, "width": int(w), "height": int(h), "oom": True,
+                    })
                     trainer.save_training_state(pt_ckpt)
 
                     self._log("  重新开始当前轮次训练...")
@@ -1313,6 +1927,9 @@ class MainWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
+        app = QApplication.instance()
+        if app is not None and not isinstance(app.style(), AppStyle):
+            app.setStyle(AppStyle())
         self.worker = None
         self.setWindowTitle("3D 高斯泼溅重建")
         self.resize(1300, 820)
@@ -1323,29 +1940,35 @@ class MainWindow(QMainWindow):
         self._preview_rows = 8
         self._resize_timer = None
         self._current_render_cfg = None
-        self._render_cfg_cache: Dict[str, Any] = {}
+        self._auto_max_gaussians = None
+        self._render_cfg_cache: Dict[Any, Any] = {}
         self._build_ui()
+        self._install_scrollbar_hover()
         self._apply_theme()
 
     def _build_ui(self):
         central = QWidget()
+        central.setObjectName("centralRoot")
         self.setCentralWidget(central)
         main_layout = QHBoxLayout(central)
         main_layout.setSpacing(0)
         main_layout.setContentsMargins(0, 0, 0, 0)
 
         sidebar = RoundedCard()
-        sidebar.setFixedWidth(410)
-        sidebar.setStyleSheet(f"background-color: {C['bg_sidebar']}; border-right: 1px solid {C['border']}; border-radius: 0;")
-        sidebar.setGraphicsEffect(None)
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(440)
+        sidebar.setStyleSheet(
+            f"#sidebar {{ background-color: {C['bg_sidebar']}; "
+            f"border: none; border-right: 1px solid {C['border']}; border-radius: 0; }}"
+        )
         sidebar_layout = QVBoxLayout(sidebar)
         sidebar_layout.setContentsMargins(0, 0, 0, 0)
         sidebar_layout.setSpacing(0)
 
         header_widget = QWidget()
         header_layout = QVBoxLayout(header_widget)
-        header_layout.setContentsMargins(20, 20, 20, 0)
-        header_layout.setSpacing(4)
+        header_layout.setContentsMargins(22, 22, 22, 0)
+        header_layout.setSpacing(SPACING_2)
 
         self.title_label = StyledLabel("3D Gaussian Splatting", font_size=18, bold=True, color=C["title"])
         header_layout.addWidget(self.title_label)
@@ -1361,7 +1984,7 @@ class MainWindow(QMainWindow):
 
         sep_top = QFrame()
         sep_top.setFixedHeight(1)
-        sep_top.setStyleSheet(f"background-color: {C['border']}; margin: 8px 0;")
+        sep_top.setStyleSheet(f"QFrame {{ background-color: {C['border_light']}; border: none; margin: 8px 0; }}")
         header_layout.addWidget(sep_top)
         sidebar_layout.addWidget(header_widget)
 
@@ -1370,57 +1993,59 @@ class MainWindow(QMainWindow):
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
-        scroll.verticalScrollBar().setStyleSheet(f"""
-            QScrollBar:vertical {{ background: {C['bg_sidebar']}; width: 6px; }}
-            QScrollBar::handle:vertical {{ background: {C['border']}; border-radius: 3px; min-height: 24px; }}
-            QScrollBar::handle:vertical:hover {{ background: {C['text_secondary']}; }}
-            QScrollBar::add-line, QScrollBar::sub-line {{ height: 0px; }}
-        """)
+        scroll.verticalScrollBar().setStyleSheet(_scrollbar_qss())
 
         scroll_content = QWidget()
         scroll_layout = QVBoxLayout(scroll_content)
-        scroll_layout.setContentsMargins(20, 12, 20, 20)
-        scroll_layout.setSpacing(16)
+        scroll_layout.setContentsMargins(22, 16, 22, 22)
+        scroll_layout.setSpacing(SPACING_5)
 
         self._add_input_section(scroll_layout)
         self._add_param_section(scroll_layout)
 
+        # 开始/停止按钮与进度条位于参数卡片下方、随内容滚动（需滚动到侧栏底部才可见）。
+        footer = QWidget()
+        fl = QVBoxLayout(footer)
+        fl.setContentsMargins(0, 0, 0, 0)
+        fl.setSpacing(SPACING_3)
+
         sep2 = QFrame()
         sep2.setFixedHeight(1)
-        sep2.setStyleSheet(f"background-color: {C['border']}; margin: 4px 0;")
-        scroll_layout.addWidget(sep2)
+        sep2.setStyleSheet(f"QFrame {{ background-color: {C['border_light']}; border: none; }}")
+        fl.addWidget(sep2)
 
         btn_area = QWidget()
         bl = QVBoxLayout(btn_area)
         bl.setContentsMargins(0, 0, 0, 0)
-        bl.setSpacing(10)
+        bl.setSpacing(SPACING_3)
 
         self.start_btn = SuccessButton("▶ 开始重建")
-        self.start_btn.setFixedHeight(42)
+        self.start_btn.setFixedHeight(46)
         self.start_btn.clicked.connect(self._on_start)
         bl.addWidget(self.start_btn)
 
         self.stop_btn = DangerButton("■ 停止")
-        self.stop_btn.setFixedHeight(42)
+        self.stop_btn.setFixedHeight(46)
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self._on_stop)
         bl.addWidget(self.stop_btn)
-
-        scroll_layout.addWidget(btn_area)
+        fl.addWidget(btn_area)
 
         prog_area = QWidget()
         pl = QVBoxLayout(prog_area)
         pl.setContentsMargins(0, 0, 0, 0)
-        pl.setSpacing(4)
-        self.progress_label = StyledLabel("就绪", font_size=10, color=C["text_secondary"])
+        pl.setSpacing(SPACING_2)
+        self.progress_label = StyledLabel("就绪", font_size=10, color=C["text_muted"])
         self.progress_bar = ThinProgressBar()
         pl.addWidget(self.progress_label)
         pl.addWidget(self.progress_bar)
-        scroll_layout.addWidget(prog_area)
+        fl.addWidget(prog_area)
+
+        scroll_layout.addWidget(footer)
         scroll_layout.addStretch()
 
         scroll.setWidget(scroll_content)
-        sidebar_layout.addWidget(scroll)
+        sidebar_layout.addWidget(scroll, stretch=1)
         main_layout.addWidget(sidebar)
 
         ma = QWidget()
@@ -1430,48 +2055,40 @@ class MainWindow(QMainWindow):
 
         tab_bar = QWidget()
         tbl = QHBoxLayout(tab_bar)
-        tbl.setContentsMargins(20, 12, 20, 0)
+        tbl.setContentsMargins(22, 14, 22, 0)
 
-        tab_style = """
-            QPushButton#tabBtnActive {
-                background-color: transparent; color: #e8ecf1;
-                border-bottom: 2px solid #3498db;
-                border-top: none; border-left: none; border-right: none;
-                border-radius: 0; padding: 6px 16px; font-size: 13px; font-weight: bold;
-            }
-            QPushButton#tabBtnInactive {
-                background-color: transparent; color: #8b949e;
-                border-bottom: 2px solid transparent;
-                border-top: none; border-left: none; border-right: none;
-                border-radius: 0; padding: 6px 16px; font-size: 13px;
-            }
-            QPushButton#tabBtnInactive:hover { color: #e8ecf1; }
-        """
-
-        self.tab_btn_preview = StyledButton("🖼 帧预览", C["bg_panel"], C["border"], RADIUS_INPUT, 12)
+        self.tab_btn_preview = StyledButton("帧预览", C["bg_panel"], C["border"], RADIUS_INPUT, 12)
         self.tab_btn_preview.setObjectName("tabBtnActive")
-        self.tab_btn_preview.setStyleSheet(tab_style)
+        self.tab_btn_preview.setStyleSheet("")
         self.tab_btn_preview.clicked.connect(lambda: self._switch_tab(0))
 
-        self.tab_btn_logs = StyledButton("📋 运行日志", C["bg_panel"], C["border"], RADIUS_INPUT, 12)
+        self.tab_btn_logs = StyledButton("运行日志", C["bg_panel"], C["border"], RADIUS_INPUT, 12)
         self.tab_btn_logs.setObjectName("tabBtnInactive")
-        self.tab_btn_logs.setStyleSheet(tab_style)
+        self.tab_btn_logs.setStyleSheet("")
         self.tab_btn_logs.clicked.connect(lambda: self._switch_tab(1))
 
-        self.tab_btn_loss = StyledButton("📈 损失曲线", C["bg_panel"], C["border"], RADIUS_INPUT, 12)
+        self.tab_btn_loss = StyledButton("损失曲线", C["bg_panel"], C["border"], RADIUS_INPUT, 12)
         self.tab_btn_loss.setObjectName("tabBtnInactive")
-        self.tab_btn_loss.setStyleSheet(tab_style)
+        self.tab_btn_loss.setStyleSheet("")
         self.tab_btn_loss.clicked.connect(lambda: self._switch_tab(2))
 
-        tbl.addWidget(self.tab_btn_preview)
-        tbl.addWidget(self.tab_btn_logs)
-        tbl.addWidget(self.tab_btn_loss)
+        tab_pill = QFrame()
+        tab_pill.setObjectName("tabPill")
+        tab_pill.setAttribute(Qt.WA_StyledBackground, True)
+        pill_layout = QHBoxLayout(tab_pill)
+        pill_layout.setContentsMargins(4, 4, 4, 4)
+        pill_layout.setSpacing(SPACING_1)
+        pill_layout.addWidget(self.tab_btn_preview)
+        pill_layout.addWidget(self.tab_btn_logs)
+        pill_layout.addWidget(self.tab_btn_loss)
+
+        tbl.addWidget(tab_pill)
         tbl.addStretch()
         rl.addWidget(tab_bar)
 
         ts = QFrame()
         ts.setFixedHeight(1)
-        ts.setStyleSheet(f"background-color: {C['border']};")
+        ts.setStyleSheet(f"QFrame {{ background-color: {C['border_light']}; border: none; }}")
         rl.addWidget(ts)
 
         self.stacked = QStackedWidget()
@@ -1479,8 +2096,8 @@ class MainWindow(QMainWindow):
 
         preview_page = QWidget()
         ppl = QVBoxLayout(preview_page)
-        ppl.setContentsMargins(20, 16, 20, 16)
-        ppl.setSpacing(12)
+        ppl.setContentsMargins(22, 18, 22, 18)
+        ppl.setSpacing(SPACING_3)
         self.preview_widget = PreviewImage()
         ppl.addWidget(self.preview_widget, alignment=Qt.AlignCenter)
 
@@ -1492,23 +2109,24 @@ class MainWindow(QMainWindow):
         self.thumb_inner = QWidget()
         self.thumb_layout = QVBoxLayout(self.thumb_inner)
         self.thumb_layout.setAlignment(Qt.AlignCenter)
-        self.thumb_layout.setSpacing(8)
+        self.thumb_layout.setSpacing(SPACING_2)
+        self.thumb_layout.setContentsMargins(0, 0, 0, 0)
         self.thumb_scroll.setWidget(self.thumb_inner)
         ppl.addWidget(self.thumb_scroll)
 
         pager = QHBoxLayout()
-        pager.setSpacing(12)
+        pager.setSpacing(SPACING_3)
         pager.setAlignment(Qt.AlignCenter)
 
         self.prev_page_btn = StyledButton("◀ 上一页", C["bg_card"], C["border"], RADIUS_INPUT, 11)
-        self.prev_page_btn.setFixedWidth(96)
+        self.prev_page_btn.setFixedWidth(110)
         self.prev_page_btn.clicked.connect(self._preview_prev_page)
 
         self.page_label = StyledLabel("帧 0-0 / 0", font_size=11, color=C["text_muted"])
         self.page_label.setAlignment(Qt.AlignCenter)
 
         self.next_page_btn = StyledButton("下一页 ▶", C["bg_card"], C["border"], RADIUS_INPUT, 11)
-        self.next_page_btn.setFixedWidth(96)
+        self.next_page_btn.setFixedWidth(110)
         self.next_page_btn.clicked.connect(self._preview_next_page)
 
         pager.addWidget(self.prev_page_btn)
@@ -1519,7 +2137,7 @@ class MainWindow(QMainWindow):
 
         log_page = QWidget()
         ll = QVBoxLayout(log_page)
-        ll.setContentsMargins(20, 16, 20, 16)
+        ll.setContentsMargins(22, 18, 22, 18)
         ll.setSpacing(0)
         self.log_viewer = LogViewer()
         ll.addWidget(self.log_viewer)
@@ -1532,36 +2150,57 @@ class MainWindow(QMainWindow):
         rl.setStretchFactor(self.stacked, 1)
         main_layout.addWidget(ma, stretch=1)
 
+    def _install_scrollbar_hover(self):
+        for sb in self.findChildren(QScrollBar):
+            sb.installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        if isinstance(obj, QScrollBar) and event.type() in (QEvent.Enter, QEvent.Leave):
+            obj.setProperty("hovered", event.type() == QEvent.Enter)
+            obj.style().unpolish(obj)
+            obj.style().polish(obj)
+            obj.update()
+        return super().eventFilter(obj, event)
+
+    @staticmethod
+    def _apply_form_label_width(form):
+        for row in range(form.rowCount()):
+            item = form.itemAt(row, QFormLayout.LabelRole)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.setMinimumWidth(FORM_LABEL_WIDTH)
+
     def _make_path_row(self, name, default=""):
         edit = QLineEdit(default)
-        edit.setStyleSheet(f"{input_fg()} min-height: 32px;")
+        edit.setStyleSheet(line_edit_qss())
         btn = AccentButton("浏览")
-        btn.setFixedWidth(64)
+        btn.setFixedWidth(74)
         btn.clicked.connect(lambda _, e=edit: self._browse_file(name, e))
         row = QHBoxLayout()
         row.addWidget(edit)
         row.addWidget(btn)
-        row.setSpacing(8)
+        row.setSpacing(SPACING_3)
         setattr(self, f"{name}_edit", edit)
         return row
 
     def _make_step_header(self, title: str) -> QWidget:
         w = QWidget()
         lay = QHBoxLayout(w)
-        lay.setContentsMargins(0, 8, 0, 0)
-        lay.setSpacing(8)
+        lay.setContentsMargins(0, 12, 0, 0)
+        lay.setSpacing(SPACING_2)
 
-        lay.addWidget(StyledLabel(title, font_size=11, bold=True, color=C["accent"]))
+        lay.addWidget(StyledLabel(title, font_size=11, bold=True, color=C["accent_text"]))
 
         line = QFrame()
         line.setFixedHeight(1)
-        line.setStyleSheet(f"background-color: {C['border']};")
+        line.setStyleSheet(f"QFrame {{ background-color: {C['border_light']}; border: none; }}")
         lay.addWidget(line, stretch=1)
         return w
 
     def _make_form(self) -> QFormLayout:
         form = QFormLayout()
-        form.setSpacing(10)
+        form.setHorizontalSpacing(SPACING_3)
+        form.setVerticalSpacing(10)
         form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         form.setFormAlignment(Qt.AlignLeft)
         form.setContentsMargins(0, 0, 0, 0)
@@ -1570,14 +2209,28 @@ class MainWindow(QMainWindow):
     def _add_input_section(self, parent_layout):
         card = RoundedCard()
         cl = QVBoxLayout(card)
-        cl.setContentsMargins(16, 14, 16, 14)
-        cl.setSpacing(10)
-        cl.addWidget(StyledLabel("📁 输入 / 输出 · 开始前设置", font_size=12, bold=True, color=C["title"]))
+        cl.setContentsMargins(18, 16, 18, 16)
+        cl.setSpacing(SPACING_3)
+        cl.addWidget(StyledLabel("输入 / 输出 · 开始前设置", font_size=12, bold=True, color=C["title"]))
 
         form = self._make_form()
-        form.addRow(StyledLabel("视频文件:", font_size=11, color=C["text_secondary"]), self._make_path_row("video"))
+        self.input_type_combo = StyledComboBox()
+        self.input_type_combo.addItems(["视频文件", "图片集（文件夹）"])
+        self.input_type_combo.setCurrentIndex(0)
+        self.input_type_combo.setToolTip(
+            "视频文件：从视频中按采样策略抽帧；\n"
+            "图片集（文件夹）：直接读取文件夹内的图片作为帧序列，按文件名自然排序（img2 在 img10 之前）。"
+        )
+        form.addRow(
+            StyledLabel("输入类型:", font_size=11, color=C["text_secondary"]),
+            self.input_type_combo,
+        )
+
+        self.video_label = StyledLabel("视频文件:", font_size=11, color=C["text_secondary"])
+        form.addRow(self.video_label, self._make_path_row("video"))
         form.addRow(StyledLabel("输出文件:", font_size=11, color=C["text_secondary"]), self._make_path_row("output", default="output.ply"))
         form.addRow(StyledLabel("工作目录:", font_size=11, color=C["text_secondary"]), self._make_path_row("workdir", default="./workdir"))
+        self._apply_form_label_width(form)
 
         cl.addLayout(form)
 
@@ -1592,64 +2245,77 @@ class MainWindow(QMainWindow):
 
     def _refresh_resume_hint(self):
         wd = self.workdir_edit.text().strip() or "./workdir"
-        base = "font-size: 10pt; font-family: 'Microsoft YaHei UI', 'Segoe UI', sans-serif;"
         if Path(wd, "training_state.pt").exists():
-            self.resume_hint.setText("🔁 检测到 training_state.pt：将从该目录续训")
-            self.resume_hint.setStyleSheet(f"color: {C['success']}; {base}")
+            self.resume_hint.setText("✓ 检测到 training_state.pt：将从该目录续训")
+            self.resume_hint.setStyleSheet(label_qss(C["success"], 10))
         else:
             self.resume_hint.setText("○ 未检测到检查点：将从头训练")
-            self.resume_hint.setStyleSheet(f"color: {C['text_muted']}; {base}")
+            self.resume_hint.setStyleSheet(label_qss(C["text_muted"], 10))
 
     def _add_param_section(self, parent_layout):
         card = RoundedCard()
         cl = QVBoxLayout(card)
-        cl.setContentsMargins(16, 14, 16, 14)
-        cl.setSpacing(10)
-        cl.addWidget(StyledLabel("⚙️ 训练参数", font_size=12, bold=True, color=C["title"]))
+        cl.setContentsMargins(18, 16, 18, 16)
+        cl.setSpacing(SPACING_3)
+        cl.addWidget(StyledLabel("训练参数", font_size=12, bold=True, color=C["title"]))
 
         self.sampling_combo = StyledComboBox()
         self.sampling_combo.addItems(["均匀采样", "智能采样", "两阶段采样"])
         self.sampling_combo.setCurrentIndex(0)
+        self.sampling_combo.setToolTip(
+            "仅视频输入生效；图片集模式按文件名自然排序读取图片。"
+        )
 
         self.fps_spin = StyledDoubleSpinBox()
         self.fps_spin.setRange(1, 60)
         self.fps_spin.setValue(15)
         self.fps_spin.setSingleStep(1)
+        self.fps_spin.setToolTip("目标采样帧率（仅视频输入生效）。")
 
         self.scale_spin = StyledDoubleSpinBox()
         self.scale_spin.setRange(0.1, 1.0)
-        self.scale_spin.setValue(0.5)
+        self.scale_spin.setValue(DEFAULT_VIDEO_SCALE)
         self.scale_spin.setSingleStep(0.05)
+        self.scale_spin.setToolTip(
+            "画面缩放比例（视频抽帧 / 图片集输入均生效）。\n"
+            f"视频模式默认 {DEFAULT_VIDEO_SCALE:g}；图片集模式默认 {DEFAULT_IMAGE_SCALE:g}"
+            "（保持原分辨率）。切换输入类型时自动恢复各模式上次设置。"
+        )
 
         self.min_frames_spin = StyledSpinBox()
         self.min_frames_spin.setRange(10, 500)
         self.min_frames_spin.setValue(30)
+        self.min_frames_spin.setToolTip("最少提取帧数（仅视频输入生效）。")
 
         self.max_frames_spin = StyledSpinBox()
         self.max_frames_spin.setRange(10, 500)
         self.max_frames_spin.setValue(200)
+        self.max_frames_spin.setToolTip(
+            "视频：最多提取帧数；\n"
+            "图片集：图片数超过该值时按文件名顺序均匀抽取。"
+        )
 
         self.pose_estimator_combo = StyledComboBox()
         self.pose_estimator_combo.addItems(["OpenCV", "COLMAP"])
 
         self.feature_type_label = StyledLabel("特征描述子:", font_size=11, color=C["text_secondary"])
         self.feature_type_combo = StyledComboBox()
-        self.feature_type_combo.addItems(["ORB（快）", "SIFT（稳）"])
+        self.feature_type_combo.addItems(["ORB（快）", "SIFT（稳）", "RootSIFT（实验）"])
         self.feature_type_combo.setToolTip(
             "ORB：二进制描述子，Hamming 距离匹配，速度快。\n"
             "SIFT：浮点描述子，L2 距离匹配，更稳健但较慢。\n"
-            "流程：提取特征 → E 本质矩阵初始化 → 三角化/PnP 重定位 → EM 加权 BA。"
+            "RootSIFT：归一化 SIFT，当前为实验性选项，暂不推荐使用（匹配较慢）。\n"
+            "流程：提取特征 → 最佳初始帧对（E 矩阵）→ PnP 跟踪/重定位 → 局部/全局 BA → 回环 / PGO。"
         )
 
         self.focal_guess_label = StyledLabel("初始焦距:", font_size=11, color=C["text_secondary"])
 
         self.focal_guess_cb = QCheckBox("使用初始焦距猜测")
         self.focal_guess_cb.setChecked(True)
-        self.focal_guess_cb.setStyleSheet(f"color: {C['text_primary']}; font-size: 11px; font-weight: 500;")
         self.focal_guess_cb.setToolTip(
             "以 1.0×图像长边作为初始像素焦距（约 53° 长边方向 FOV）\n"
             "传给位姿估算器，作为 E 矩阵与 PnP 的焦距初值。\n"
-            "仅在使用 OpenCV 位姿估算时生效；COLMAP 后端忽略此参数。"
+            "仅在使用自研 SfM（OpenCV）位姿估算时生效；COLMAP 后端忽略此参数。"
         )
 
         self.epochs_spin = StyledSpinBox()
@@ -1680,17 +2346,14 @@ class MainWindow(QMainWindow):
 
         self.random_bg_cb = QCheckBox("随机黑白背景")
         self.random_bg_cb.setChecked(True)
-        self.random_bg_cb.setStyleSheet(f"color: {C['text_primary']}; font-size: 11px; font-weight: 500;")
 
         self.train_focal_cb = QCheckBox("自动微调焦距")
         self.train_focal_cb.setChecked(True)
-        self.train_focal_cb.setStyleSheet(f"color: {C['text_primary']}; font-size: 11px; font-weight: 500;")
 
         self.amp_label = StyledLabel("混合精度:", font_size=11, color=C["text_secondary"])
 
         self.amp_cb = QCheckBox("自动混合精度 (AMP)")
         self.amp_cb.setChecked(False)
-        self.amp_cb.setStyleSheet(f"color: {C['text_primary']}; font-size: 11px; font-weight: 500;")
         self.amp_cb.setToolTip(
             "启用 PyTorch 自动混合精度（AMP）：在 CUDA 上通过 torch.autocast 让适合的算子自动以 FP16 计算，"
             "并用 GradScaler 处理梯度缩放，以加速并降低显存占用。\n"
@@ -1709,7 +2372,6 @@ class MainWindow(QMainWindow):
             self._device_map = {"自动": "auto", "CPU": "cpu"}
 
         self.device_combo.currentTextChanged.connect(self._on_device_changed)
-        self._on_device_changed(self.device_combo.currentText())
 
         cl.addWidget(self._make_step_header("帧提取"))
         f1 = self._make_form()
@@ -1718,7 +2380,18 @@ class MainWindow(QMainWindow):
         f1.addRow(StyledLabel("画面缩放:", font_size=11, color=C["text_secondary"]), self.scale_spin)
         f1.addRow(StyledLabel("最少帧数:", font_size=11, color=C["text_secondary"]), self.min_frames_spin)
         f1.addRow(StyledLabel("最多帧数:", font_size=11, color=C["text_secondary"]), self.max_frames_spin)
+        self._apply_form_label_width(f1)
         cl.addLayout(f1)
+        self._frame_form = f1
+
+        self.image_mode_hint = StyledLabel(
+            "图片集模式：按文件名自然排序读取文件夹内全部图片（超过“最多帧数”时均匀抽取），"
+            "采样模式 / 采样帧率 / 最少帧数不生效；画面缩放默认 1.0。",
+            font_size=10, color=C["text_muted"],
+        )
+        self.image_mode_hint.setWordWrap(True)
+        self.image_mode_hint.setVisible(False)
+        cl.addWidget(self.image_mode_hint)
 
         cl.addWidget(self._make_step_header("相机位姿估算"))
         f2 = self._make_form()
@@ -1726,29 +2399,55 @@ class MainWindow(QMainWindow):
         f2.addRow(self.feature_type_label, self.feature_type_combo)
         f2.addRow(self.focal_guess_label, self.focal_guess_cb)
 
-        # [B1] 回环 / PGO 开关
         self.loop_cb = QCheckBox("启用回环检测")
         self.loop_cb.setChecked(True)
-        self.loop_cb.setStyleSheet(f"color: {C['text_primary']}; font-size: 11px; font-weight: 500;")
         self.loop_cb.setToolTip(
-            "基于词袋（BoW）+ PnP RANSAC 几何验证检测回环。\n"
+            "基于词袋（BoW）+ F/H 几何验证 + PnP RANSAC 检测回环。\n"
             "短序列或纯前向拍摄可关闭以加速，并避免误回环。\n"
-            "仅在使用 OpenCV 位姿估算时生效。"
+            "仅在使用自研 SfM（OpenCV）位姿估算时生效。"
         )
         self.loop_label = StyledLabel("回环检测:", font_size=11, color=C["text_secondary"])
 
         self.pgo_cb = QCheckBox("启用位姿图优化")
         self.pgo_cb.setChecked(True)
-        self.pgo_cb.setStyleSheet(f"color: {C['text_primary']}; font-size: 11px; font-weight: 500;")
         self.pgo_cb.setToolTip(
-            "在全局 BA 之后对关键帧位姿做位姿图优化（Huber 核）。\n"
+            "在全局 BA 之后对关键帧位姿做位姿图优化（Cauchy 鲁棒核）。\n"
             "无回环时收益有限，可关闭以加速。\n"
-            "仅在使用 OpenCV 位姿估算时生效。"
+            "仅在使用自研 SfM（OpenCV）位姿估算时生效。"
         )
         self.pgo_label = StyledLabel("位姿图优化:", font_size=11, color=C["text_secondary"])
 
+        self.self_calib_cb = QCheckBox("启用径向畸变自标定")
+        self.self_calib_cb.setChecked(True)
+        self.self_calib_cb.setToolTip(
+            "无标定输入时在 BA 中估计径向畸变 k1；k1 显著时自动用去畸变特征重跑第二遍。\n"
+            "关闭可避免第二遍重建（更快），但畸变较大的素材精度会下降。\n"
+            "仅在使用自研 SfM（OpenCV）位姿估算时生效。"
+        )
+        self.self_calib_label = StyledLabel("畸变自标定:", font_size=11, color=C["text_secondary"])
+
+        self.global_match_cb = QCheckBox("启用全局匹配")
+        self.global_match_cb.setChecked(False)
+        self.global_match_cb.setToolTip(
+            "在回环检测之外增加全局匹配扩展，用于宽基线 / 无序图片集。\n"
+            "需要同时启用回环检测；仅在使用自研 SfM（OpenCV）位姿估算时生效。"
+        )
+        self.global_match_label = StyledLabel("全局匹配:", font_size=11, color=C["text_secondary"])
+
+        self.sfm_accel_cb = QCheckBox("启用 Cython 加速")
+        self.sfm_accel_cb.setChecked(True)
+        self.sfm_accel_cb.setToolTip(
+            "启用 sfm_accel 加速内核；不可用或关闭时回退纯 Python，结果一致但较慢。\n"
+            "仅在使用自研 SfM（OpenCV）位姿估算时生效。"
+        )
+        self.sfm_accel_label = StyledLabel("SfM 加速:", font_size=11, color=C["text_secondary"])
+
         f2.addRow(self.loop_label, self.loop_cb)
         f2.addRow(self.pgo_label, self.pgo_cb)
+        f2.addRow(self.self_calib_label, self.self_calib_cb)
+        f2.addRow(self.global_match_label, self.global_match_cb)
+        f2.addRow(self.sfm_accel_label, self.sfm_accel_cb)
+        self._apply_form_label_width(f2)
         cl.addLayout(f2)
 
         cl.addWidget(self._make_step_header("高斯训练"))
@@ -1763,12 +2462,25 @@ class MainWindow(QMainWindow):
         f3.addRow(StyledLabel("焦距自校准:", font_size=11, color=C["text_secondary"]), self.train_focal_cb)
         f3.addRow(self.amp_label, self.amp_cb)
         f3.addRow(StyledLabel("计算设备:", font_size=11, color=C["text_secondary"]), self.device_combo)
+        self._apply_form_label_width(f3)
         cl.addLayout(f3)
 
         parent_layout.addWidget(card)
 
+        # 输入类型切换（视频 / 图片集）：控件加入布局后再首次调用，
+        # 避免 setRowVisible / setVisible 作用于无父级控件时闪出独立小窗口。
+        self._scale_by_mode = {
+            "video": self.scale_spin.value(),
+            "images": float(DEFAULT_IMAGE_SCALE),
+        }
+        self._active_input_mode = "video"
+        self.input_type_combo.currentTextChanged.connect(self._on_input_mode_changed)
+        self._on_input_mode_changed(self.input_type_combo.currentText())
+
         self._on_pose_estimator_changed(self.pose_estimator_combo.currentText())
         self.pose_estimator_combo.currentTextChanged.connect(self._on_pose_estimator_changed)
+        # 同样需在控件加入布局后再切换可见性，避免无父级 setVisible(True) 闪出独立小窗口。
+        self._on_device_changed(self.device_combo.currentText())
 
     def _resolve_device(self) -> str:
         device = self._device_map.get(self.device_combo.currentText(), "auto")
@@ -1776,26 +2488,94 @@ class MainWindow(QMainWindow):
             device = "cuda" if torch.cuda.is_available() else "cpu"
         return device
 
-    def _get_render_config(self, device: Optional[str] = None):
-        """按设备缓存 auto_tune_config 结果，避免重复探测显存/内存。"""
+    def _get_render_config(self, device: Optional[str] = None,
+                           image_width: Optional[int] = None,
+                           image_height: Optional[int] = None):
+        """按设备与帧分辨率缓存 auto_tune_config 结果，避免重复探测显存/内存。"""
         device = device or self._resolve_device()
-        if device not in self._render_cfg_cache:
-            self._render_cfg_cache[device] = auto_tune_config(device=device)
-        return self._render_cfg_cache[device]
+        w = int(image_width) if image_width else 0
+        h = int(image_height) if image_height else 0
+        key = (device, w, h)
+        if key not in self._render_cfg_cache:
+            self._render_cfg_cache[key] = auto_tune_config(
+                device=device, image_width=w or None, image_height=h or None)
+        return self._render_cfg_cache[key]
+
+    def _max_gaussians_tooltip(self, device, cfg, image_w=None, image_h=None,
+                               auto_cap=None, extra=""):
+        cap = int(auto_cap if auto_cap is not None else cfg.max_gaussians)
+        if cfg.source == "cuda-nvrtc":
+            if image_w and image_h:
+                res_note = f"实际帧分辨率 {image_w}x{image_h}"
+            else:
+                res_note = "参考分辨率 1920x1080（训练开始时按实际帧尺寸重算）"
+            head = f"当前设备（{device}）按{res_note}估算的自适应上限 {cap}"
+        elif cfg.source == "cpu":
+            head = f"当前设备（{device}）按系统内存 {cfg.hardware_gb:.1f}GB 分档的保守上限 {cap}"
+        else:
+            head = f"当前设备（{device}）PyTorch 回退档位（可用显存 {cfg.hardware_gb:.1f}GB）上限 {cap}"
+        return (
+            f"{head}，来源：{cfg.source}。\n"
+            f"可在此范围内手动下调以降低显存/内存占用。{extra}"
+        )
 
     def _init_max_gaussians_spinbox(self):
         device = self._resolve_device()
         cfg = self._get_render_config(device)
         self._current_render_cfg = cfg
         auto_max = cfg.max_gaussians
+        self._auto_max_gaussians = auto_max
         self.max_gaussians_spin.setRange(10000, auto_max)
         self.max_gaussians_spin.setValue(auto_max)
         self.max_gaussians_spin.setSingleStep(max(auto_max // 20, 5000))
         self.max_gaussians_spin.setToolTip(
-            f"当前设备（{device}）自适应上限 {auto_max}，"
-            f"来源：{cfg.source}，硬件 {cfg.hardware_gb:.1f}GB。\n"
-            f"此值为当前设备可达上限，可在此范围内下调以降低显存/内存占用。"
+            self._max_gaussians_tooltip(device, cfg, auto_cap=auto_max)
         )
+
+    def _probe_input_dimensions(self):
+        """按当前输入类型与画面缩放估算实际帧尺寸 (w, h)；失败返回 (None, None)。"""
+        path = self.video_edit.text().strip()
+        try:
+            scale = float(self.scale_spin.value())
+        except Exception:
+            scale = 1.0
+        try:
+            if self._is_image_input():
+                if not path or not os.path.isdir(path):
+                    return None, None
+                files = list_image_files(path)
+                if not files:
+                    return None, None
+                img = None
+                for fp in files:
+                    img = read_image_bgr(fp)
+                    if img is not None:
+                        break
+                if img is None:
+                    return None, None
+                h, w = img.shape[:2]
+            else:
+                if not path or not os.path.isfile(path):
+                    return None, None
+                cap = cv2.VideoCapture(path)
+                try:
+                    if not cap.isOpened():
+                        return None, None
+                    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+                    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+                finally:
+                    cap.release()
+                if w <= 0 or h <= 0:
+                    return None, None
+        except Exception:
+            return None, None
+        ww = int(w * scale)
+        hh = int(h * scale)
+        if ww % 2 != 0:
+            ww += 1
+        if hh % 2 != 0:
+            hh += 1
+        return max(ww, 2), max(hh, 2)
 
     def _on_device_changed(self, _text: str):
         self._init_max_gaussians_spinbox()
@@ -1807,25 +2587,109 @@ class MainWindow(QMainWindow):
 
     def _on_pose_estimator_changed(self, text: str):
         is_colmap = text == "COLMAP"
-        self.feature_type_label.setVisible(not is_colmap)
-        self.feature_type_combo.setVisible(not is_colmap)
-        self.focal_guess_label.setVisible(not is_colmap)
-        self.focal_guess_cb.setVisible(not is_colmap)
-        self.loop_label.setVisible(not is_colmap)
-        self.loop_cb.setVisible(not is_colmap)
-        self.pgo_label.setVisible(not is_colmap)
-        self.pgo_cb.setVisible(not is_colmap)
+        for widget in (
+            self.feature_type_label, self.feature_type_combo,
+            self.focal_guess_label, self.focal_guess_cb,
+            self.loop_label, self.loop_cb,
+            self.pgo_label, self.pgo_cb,
+            self.self_calib_label, self.self_calib_cb,
+            self.global_match_label, self.global_match_cb,
+            self.sfm_accel_label, self.sfm_accel_cb,
+        ):
+            widget.setVisible(not is_colmap)
+
+    def _is_image_input(self) -> bool:
+        return self.input_type_combo.currentIndex() == 1
+
+    def _on_input_mode_changed(self, _text: str):
+        new_mode = "images" if self._is_image_input() else "video"
+        old_mode = getattr(self, "_active_input_mode", new_mode)
+        if new_mode != old_mode:
+            # 两种模式各自记住缩放值：视频默认 0.5，图片集默认 1.0
+            self._scale_by_mode[old_mode] = self.scale_spin.value()
+            self.scale_spin.setValue(
+                self._scale_by_mode.get(
+                    new_mode,
+                    DEFAULT_IMAGE_SCALE if new_mode == "images" else DEFAULT_VIDEO_SCALE,
+                )
+            )
+            self._active_input_mode = new_mode
+            # 清空与新模式不匹配的路径，避免把文件/文件夹误当作新类型的输入
+            path = self.video_edit.text().strip()
+            if new_mode == "images" and path and not os.path.isdir(path):
+                self.video_edit.clear()
+            elif new_mode == "video" and path and not os.path.isfile(path):
+                self.video_edit.clear()
+
+        is_images = new_mode == "images"
+        self.video_label.setText("图片文件夹:" if is_images else "视频文件:")
+        # 采样模式 / 采样帧率 / 最少帧数仅用于视频抽帧
+        for widget in (self.sampling_combo, self.fps_spin, self.min_frames_spin):
+            self._frame_form.setRowVisible(widget, not is_images)
+        self.image_mode_hint.setVisible(is_images)
 
     def _apply_theme(self):
         self.setStyleSheet(f"""
-            QMainWindow {{ background-color: {C["bg"]}; }}
-            QWidget {{ background-color: transparent; color: {C["text_primary"]}; font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; }}
-            QScrollBar:vertical {{ background-color: {C["bg"]}; width: 8px; border: none; }}
-            QScrollBar::handle:vertical {{ background-color: {C["border"]}; border-radius: 4px; min-height: 24px; }}
-            QScrollBar::handle:vertical:hover {{ background-color: {C["text_secondary"]}; }}
-            QScrollBar::add-line, QScrollBar::sub-line {{ border: none; background: none; }}
-            QScrollBar::add-page, QScrollBar::sub-page {{ background: none; }}
-            QSplitter::handle {{ background-color: {C["border"]}; }}
+            QWidget {{
+                background-color: transparent;
+                color: {C['text_primary']};
+                font-family: {FONT_SANS};
+                font-size: 13px;
+            }}
+            QMainWindow {{ background-color: {C['bg']}; }}
+            QWidget#centralRoot {{ background-color: {C['bg']}; }}
+            QFrame#tabPill {{
+                background-color: {C['bg_panel']};
+                border: 1px solid {C['border_light']};
+                border-radius: {RADIUS_BTN}px;
+            }}
+            {TAB_QSS}
+            {line_edit_qss("QLineEdit")}
+            QCheckBox {{
+                color: {C['text_primary']};
+                font-size: 13px;
+                font-weight: 500;
+                spacing: {SPACING_3}px;
+                font-family: {FONT_SANS};
+                background: transparent;
+            }}
+            QCheckBox:hover {{ color: {C['on_accent']}; }}
+            QCheckBox:pressed, QCheckBox:focus {{ color: {C['text_primary']}; }}
+            QCheckBox:disabled {{ color: {C['text_disabled']}; }}
+            QCheckBox::indicator {{ width: 16px; height: 16px; }}
+            {_scrollbar_qss()}
+            QMessageBox {{ background-color: {C['bg_panel']}; }}
+            QMessageBox QLabel {{
+                color: {C['text_primary']};
+                background-color: transparent;
+                font-size: 13px;
+                font-family: {FONT_SANS};
+            }}
+            QMessageBox QPushButton {{
+                background-color: {C['btn_bg']};
+                color: {C['text_primary']};
+                border: 1px solid {C['btn_border']};
+                border-radius: {RADIUS_BTN}px;
+                padding: {SPACING_2}px {SPACING_4}px;
+                font-size: 13px;
+                font-weight: 600;
+                min-width: 72px;
+                font-family: {FONT_SANS};
+            }}
+            QMessageBox QPushButton:focus {{ border-color: {C['border_focus']}; }}
+            QMessageBox QPushButton:hover {{
+                background-color: {C['btn_hover']};
+                border-color: {C['btn_hover_border']};
+            }}
+            QMessageBox QPushButton:pressed {{
+                background-color: {C['btn_pressed']};
+                border-color: {C['btn_pressed_border']};
+            }}
+            QMessageBox QPushButton:disabled {{
+                background-color: {C['btn_disabled_bg']};
+                color: {C['btn_disabled_fg']};
+                border-color: {C['btn_disabled_border']};
+            }}
         """)
 
     def _switch_tab(self, idx):
@@ -1838,7 +2702,10 @@ class MainWindow(QMainWindow):
 
     def _browse_file(self, kind, target_edit):
         if kind == "video":
-            path, _ = QFileDialog.getOpenFileName(self, "选择视频", "", "视频文件 (*.mp4 *.avi *.mov *.mkv);;所有文件 (*)")
+            if self._is_image_input():
+                path = QFileDialog.getExistingDirectory(self, "选择图片集文件夹")
+            else:
+                path, _ = QFileDialog.getOpenFileName(self, "选择视频", "", "视频文件 (*.mp4 *.avi *.mov *.mkv);;所有文件 (*)")
         elif kind == "output":
             path, _ = QFileDialog.getSaveFileName(self, "保存 PLY", "output.ply", "PLY 文件 (*.ply);;所有文件 (*)")
         else:
@@ -1846,7 +2713,22 @@ class MainWindow(QMainWindow):
         if path:
             target_edit.setText(path)
             if kind == "video":
-                self._show_single_preview(path)
+                if self._is_image_input():
+                    self._show_image_set_preview(path)
+                else:
+                    self._show_single_preview(path)
+
+    def _show_image_set_preview(self, image_dir):
+        """读取图片集中间位置的一张图片作为预览（兼容中文路径）。"""
+        try:
+            files = list_image_files(image_dir)
+            if not files:
+                return
+            img = read_image_bgr(files[len(files) // 2])
+            if img is not None:
+                self.preview_widget.set_image(img)
+        except Exception:
+            pass
 
     def _show_single_preview(self, vp):
         """读取视频中间帧作为预览；失败时回退到第 0 帧。"""
@@ -1871,11 +2753,27 @@ class MainWindow(QMainWindow):
                 cap.release()
 
     def _on_start(self):
-        video = self.video_edit.text().strip()
+        is_images = self._is_image_input()
+        input_mode = "images" if is_images else "video"
+        source = self.video_edit.text().strip()
         output = self.output_edit.text().strip()
         workdir = self.workdir_edit.text().strip() or "./workdir"
 
-        if not video or not os.path.isfile(video):
+        if is_images:
+            if not source or not os.path.isdir(source):
+                QMessageBox.warning(self, "提示", "请选择有效的图片文件夹。")
+                return
+            try:
+                n_images = len(list_image_files(source))
+            except OSError:
+                n_images = 0
+            if n_images < 2:
+                QMessageBox.warning(
+                    self, "提示",
+                    "该文件夹中未找到足够的图片（至少需要 2 张 jpg/jpeg/png/bmp/tif/tiff/webp）。",
+                )
+                return
+        elif not source or not os.path.isfile(source):
             QMessageBox.warning(self, "提示", "请选择有效的视频文件。")
             return
         if not output:
@@ -1891,15 +2789,59 @@ class MainWindow(QMainWindow):
         device = self._resolve_device()
 
         pose_estimator = "colmap" if self.pose_estimator_combo.currentIndex() == 1 else "opencv"
-        feature_type = "sift" if self.feature_type_combo.currentIndex() == 1 else "orb"
+        _ft_idx = self.feature_type_combo.currentIndex()
+        feature_type = "rootsift" if _ft_idx == 2 else ("sift" if _ft_idx == 1 else "orb")
 
-        render_config = self._get_render_config(device)
-        spin_max = self.max_gaussians_spin.value()
-        if spin_max != render_config.max_gaussians:
-            render_config = replace(render_config, max_gaussians=int(spin_max))
+        # 取得文本框里尚未回车提交的值（如刚输入的高斯上限 / 缩放）
+        try:
+            self.max_gaussians_spin._commit_value()
+            self.scale_spin._commit_value()
+        except Exception:
+            pass
+        probe_w, probe_h = self._probe_input_dimensions()
+        base_cfg = self._get_render_config(device, probe_w, probe_h)
+        spin_max = int(self.max_gaussians_spin.value())
+        is_auto = (
+            self._auto_max_gaussians is not None
+            and spin_max == int(self._auto_max_gaussians)
+        )
+        pending_warn = None
+        if is_auto:
+            render_config = base_cfg
+            self._auto_max_gaussians = base_cfg.max_gaussians
+            self._current_render_cfg = base_cfg
+            self.max_gaussians_spin.setRange(10000, base_cfg.max_gaussians)
+            self.max_gaussians_spin.setValue(base_cfg.max_gaussians)
+            self.max_gaussians_spin.setSingleStep(max(base_cfg.max_gaussians // 20, 5000))
+            self.max_gaussians_spin.setToolTip(
+                self._max_gaussians_tooltip(
+                    device, base_cfg, probe_w, probe_h, base_cfg.max_gaussians)
+            )
+            spin_max = int(base_cfg.max_gaussians)
+        else:
+            eff_max = spin_max
+            if eff_max > base_cfg.max_gaussians:
+                pending_warn = (
+                    f"[WARN] 手动高斯上限 {eff_max} 超过当前分辨率自动上限 "
+                    f"{base_cfg.max_gaussians}，已按自动上限处理"
+                )
+                eff_max = base_cfg.max_gaussians
+            render_config = replace(base_cfg, max_gaussians=int(eff_max))
+            spin_max = int(eff_max)
+            self.max_gaussians_spin.setRange(10000, base_cfg.max_gaussians)
+            self.max_gaussians_spin.setValue(spin_max)
+            self.max_gaussians_spin.setSingleStep(max(base_cfg.max_gaussians // 20, 5000))
+            self.max_gaussians_spin.setToolTip(
+                self._max_gaussians_tooltip(
+                    device, base_cfg, probe_w, probe_h, base_cfg.max_gaussians)
+            )
+            self._current_render_cfg = render_config
+            self._auto_max_gaussians = base_cfg.max_gaussians
 
         config = {
-            "video": video,
+            "input_mode": input_mode,
+            "video": "" if is_images else source,
+            "images_dir": source if is_images else "",
             "output": output,
             "workdir": workdir,
             "sampling_mode": sampling_mode,
@@ -1911,6 +2853,15 @@ class MainWindow(QMainWindow):
             "use_focal_guess": self.focal_guess_cb.isChecked(),
             "enable_loop": self.loop_cb.isChecked(),
             "enable_pgo": self.pgo_cb.isChecked(),
+            "enable_global_matching": self.global_match_cb.isChecked(),
+            "self_calibrate": self.self_calib_cb.isChecked(),
+            "self_calib_iter": False,
+            "rot_edge_weight": None,
+            "pose_outlier_deg": None,
+            "ba_threads": 1,
+            "feat_workers": None,
+            "use_accel": self.sfm_accel_cb.isChecked(),
+            "pnp_probe": False,
             "sh_degree": sh_degree,
             "sh_warmup_steps": self.sh_warmup_spin.value(),
             "ssim_warmup_steps": self.ssim_warmup_spin.value(),
@@ -1922,16 +2873,17 @@ class MainWindow(QMainWindow):
             "pose_estimator": pose_estimator,
             "feature_type": feature_type,
             "render_config": render_config,
+            "max_gaussians_auto": bool(is_auto),
         }
 
         self.start_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self.status_dot.set_status("running")
         self.status_text.setText("运行中…")
-        self.status_text.setStyleSheet(f"color: {C['success']}; font-size: 10pt;")
+        self.status_text.setStyleSheet(label_qss(C["text_secondary"], 10))
         self.progress_bar.setValue(0)
         self.progress_label.setText("准备启动…")
-        self.progress_label.setStyleSheet(f"color: {C['text_secondary']}; font-size: 10pt;")
+        self.progress_label.setStyleSheet(label_qss(C["text_secondary"], 10))
         self.log_viewer.clear()
 
         has_ckpt = Path(workdir, "training_state.pt").exists()
@@ -1939,45 +2891,80 @@ class MainWindow(QMainWindow):
         self._log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
         self._log("  3D 高斯泼溅重建 启动")
         self._log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
-        self._log(f"📹  视频:      {config['video']}")
-        self._log(f"💾  输出:      {config['output']}")
-        self._log(f"🎯  采样模式:  {config['sampling_mode']}")
-        self._log(f"⚙️   帧率:      {config['fps']} FPS")
-        self._log(f"📐  缩放比例:  {config['scale']:.2f}")
-        self._log(f"🎞️   帧数范围:  {config['min_frames']}–{config['max_frames']}")
-        self._log(f"🗺️  位姿估算:  {config['pose_estimator']}")
-        self._log(f"🔎  初始焦距:  {'开（1.0×长边）' if config['use_focal_guess'] else '关'}")
-        self._log(f"🔄  训练轮次:  {config['num_epochs']}")
+        self._log(f"[INFO] 输出:      {config['output']}")
+        if is_images:
+            self._log(f"[INFO] 图片集:    {config['images_dir']}")
+            self._log(f"[INFO] 缩放比例:  {config['scale']:.2f}")
+            self._log(f"[INFO] 最多帧数:  {config['max_frames']}")
+        else:
+            self._log(f"[INFO] 视频:      {config['video']}")
+            self._log(f"[INFO] 采样模式:  {config['sampling_mode']}")
+            self._log(f"[INFO] 帧率:      {config['fps']} FPS")
+            self._log(f"[INFO] 缩放比例:  {config['scale']:.2f}")
+            self._log(f"[INFO] 帧数范围:  {config['min_frames']}–{config['max_frames']}")
+        self._log(f"[INFO] 位姿估算:  {config['pose_estimator']}")
+        self._log(f"[INFO] 初始焦距:  {'开（1.0×长边）' if config['use_focal_guess'] else '关'}")
+        self._log(f"[INFO] 训练轮次:  {config['num_epochs']}")
 
-        auto_max = render_config.max_gaussians
-        tag = "自适应上限" if spin_max == auto_max else "手动下调"
-        self._log(f"🧮  高斯上限:  {spin_max}（{tag}，按设备 {device}，"
+        tag = "自适应上限" if is_auto else "手动下调"
+        self._log(f"[INFO] 高斯上限:  {spin_max}（{tag}，按设备 {device}，"
                   f"硬件 {render_config.hardware_gb:.1f}GB）")
+        if pending_warn:
+            self._log(pending_warn)
 
-        self._log(f"💻  计算设备:  {config['device']}")
-        self._log(f"📂  工作目录:  {config['workdir']}")
-        self._log(f"🔁  续训检查点: {'有（将续训）' if has_ckpt else '无（从头训练）'}")
-        self._log(f"🎨  SH 阶数:   {config['sh_degree']}")
-        self._log(f"🔥  SH 升温:   {config['sh_warmup_steps']} 步")
-        self._log(f"📈  SSIM 升温: {config['ssim_warmup_steps']} 步")
-        self._log(f"🎲  动态背景:  {'是' if config['random_background'] else '否'}")
-        self._log(f"🔍  焦距自校准: {'是' if config['train_focal'] else '否'}")
+        self._log(f"[INFO] 计算设备:  {config['device']}")
+        self._log(f"[INFO] 工作目录:  {config['workdir']}")
+        self._log(f"[INFO] 续训检查点: {'有（将续训）' if has_ckpt else '无（从头训练）'}")
+        self._log(f"[INFO] SH 阶数:   {config['sh_degree']}")
+        self._log(f"[INFO] SH 升温:   {config['sh_warmup_steps']} 步")
+        self._log(f"[INFO] SSIM 升温: {config['ssim_warmup_steps']} 步")
+        self._log(f"[INFO] 动态背景:  {'是' if config['random_background'] else '否'}")
+        self._log(f"[INFO] 焦距自校准: {'是' if config['train_focal'] else '否'}")
 
         if config["pose_estimator"] == "opencv":
-            self._log(f"🔁  回环检测:  {'开' if config['enable_loop'] else '关'}")
-            self._log(f"🧭  位姿图优化: {'开' if config['enable_pgo'] else '关'}")
+            self._log(f"[INFO] 特征描述子: {config['feature_type']}")
+            self._log(f"[INFO] 回环检测:  {'开' if config['enable_loop'] else '关'}")
+            self._log(f"[INFO] 位姿图优化: {'开' if config['enable_pgo'] else '关'}")
+            self._log(f"[INFO] 畸变自标定: {'开' if config['self_calibrate'] else '关'}")
+            self._log(f"[INFO] 全局匹配:  {'开' if config['enable_global_matching'] else '关'}")
+            self._log(f"[INFO] SfM 加速:  {'开' if config['use_accel'] else '关'}")
         self.worker = PipelineWorker(config)
         self.worker.log_signal.connect(self._append_log)
         self.worker.progress_signal.connect(self._update_progress)
         self.worker.finished_signal.connect(self._on_finished)
         self.worker.frame_paths_signal.connect(self._show_preview_frames)
         self.worker.loss_signal.connect(self._on_loss_update)
+        if hasattr(self.worker, "render_config_signal"):
+            self.worker.render_config_signal.connect(self._on_worker_render_config)
         self.worker.start()
+
+    def _on_worker_render_config(self, info):
+        """同步工作线程最终使用的渲染配置（实际分辨率重算 / OOM 下调）。"""
+        try:
+            cfg = info.get("config")
+            if cfg is None:
+                return
+            auto_cap = max(10000, int(info.get("auto_cap", cfg.max_gaussians)))
+            val = max(10000, min(auto_cap, int(cfg.max_gaussians)))
+            w = info.get("width")
+            h = info.get("height")
+            self._current_render_cfg = cfg
+            self._auto_max_gaussians = auto_cap
+            self.max_gaussians_spin.setRange(10000, auto_cap)
+            self.max_gaussians_spin.setValue(val)
+            self.max_gaussians_spin.setSingleStep(max(auto_cap // 20, 5000))
+            self.max_gaussians_spin.setToolTip(
+                self._max_gaussians_tooltip(
+                    self._resolve_device(), cfg, w, h, auto_cap,
+                    "（OOM 后已自动下调）" if info.get("oom") else "")
+            )
+        except Exception:
+            pass
 
     def _on_stop(self):
         if self.worker and self.worker.isRunning():
             self.worker.stop()
-            self._log("\n⏹ 正在停止…")
+            self._log("\n[STOP] 正在停止…")
 
     def _on_finished(self, success, message):
         self.start_btn.setEnabled(True)
@@ -1987,27 +2974,27 @@ class MainWindow(QMainWindow):
 
         if success:
             self.status_dot.set_status("done")
-            self.status_text.setText("完成 ✓")
-            self.status_text.setStyleSheet(f"color: {C['success']}; font-size: 10pt;")
+            self.status_text.setText("完成")
+            self.status_text.setStyleSheet(label_qss(C["success"], 10))
             self.progress_bar.setValue(100)
             self.progress_label.setText("重建完成！")
-            self.progress_label.setStyleSheet(f"color: {C['success']}; font-size: 10pt;")
-            self._log(f"✅ {message}")
-            self._log("🎉 3D 重建完成！请在输出目录查看 PLY 文件。")
+            self.progress_label.setStyleSheet(label_qss(C["success"], 10))
+            self._log(f"[OK] {message}")
+            self._log("[DONE] SfM 重建完成！请在输出目录查看结果。")
         elif canceled:
             self.status_dot.set_status("idle")
             self.status_text.setText("已取消")
-            self.status_text.setStyleSheet(f"color: {C['text_secondary']}; font-size: 10pt;")
+            self.status_text.setStyleSheet(label_qss(C["text_muted"], 10))
             self.progress_label.setText("已取消")
-            self.progress_label.setStyleSheet(f"color: {C['text_secondary']}; font-size: 10pt;")
-            self._log(f"⏹ {message}")
+            self.progress_label.setStyleSheet(label_qss(C["text_muted"], 10))
+            self._log(f"[STOP] {message}")
         else:
             self.status_dot.set_status("error")
-            self.status_text.setText("失败 ✗")
-            self.status_text.setStyleSheet(f"color: {C['danger']}; font-size: 10pt;")
+            self.status_text.setText("失败")
+            self.status_text.setStyleSheet(label_qss(C["danger"], 10))
             self.progress_label.setText("重建失败")
-            self.progress_label.setStyleSheet(f"color: {C['danger']}; font-size: 10pt;")
-            self._log(f"❌ {message}")
+            self.progress_label.setStyleSheet(label_qss(C["danger"], 10))
+            self._log(f"[ERR] {message}")
 
         self._refresh_resume_hint()
 
@@ -2083,7 +3070,7 @@ class MainWindow(QMainWindow):
             global_idx = start + i
             if i % self._preview_cols == 0:
                 row = QHBoxLayout()
-                row.setSpacing(8)
+                row.setSpacing(SPACING_2)
                 row.setAlignment(Qt.AlignCenter)
                 self.thumb_layout.addLayout(row)
 
@@ -2098,19 +3085,29 @@ class MainWindow(QMainWindow):
                 lbl = QLabel()
                 lbl.setPixmap(pix)
                 lbl.setAlignment(Qt.AlignCenter)
-                lbl.setStyleSheet(f"background-color: {C['bg']}; border: 1px solid {C['border_light']}; border-radius: 6px;")
+                lbl.setStyleSheet(
+                    f"QLabel {{ background-color: {C['bg']}; "
+                    f"border: 1px solid {C['border_light']}; "
+                    f"border-radius: {RADIUS_INPUT}px; }}"
+                )
 
                 card = QWidget()
+                card.setObjectName("thumbCard")
+                card.setAttribute(Qt.WA_StyledBackground, True)
+                card.setStyleSheet(
+                    f"QWidget#thumbCard {{ background-color: {C['bg_card']}; "
+                    f"border: 1px solid {C['border_light']}; "
+                    f"border-radius: {RADIUS_BTN}px; }}"
+                )
                 cl = QVBoxLayout(card)
-                cl.setContentsMargins(2, 2, 2, 2)
-                cl.setSpacing(2)
+                cl.setContentsMargins(4, 4, 4, 4)
+                cl.setSpacing(SPACING_1)
                 cl.addWidget(lbl)
 
                 fl = StyledLabel(f"帧 {global_idx}", font_size=9, color=C["text_muted"])
                 fl.setAlignment(Qt.AlignCenter)
                 cl.addWidget(fl)
 
-                card.setStyleSheet(f"background-color: {C['bg_card']}; border: 1px solid {C['border_light']}; border-radius: 8px;")
                 row.addWidget(card)
             except Exception:
                 pass
@@ -2168,7 +3165,7 @@ def main():
     setup_logging()
     set_affinity_to_all_cores()
     app = QApplication(sys.argv)
-    app.setStyle("Fusion")
+    app.setStyle(AppStyle())
     app.setApplicationName("3D Gaussian Splatting")
     window = MainWindow()
     window.show()

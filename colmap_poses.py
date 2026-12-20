@@ -2,7 +2,7 @@
 基于 COLMAP 的位姿估计。
 
 封装 COLMAP CLI：特征提取 → 匹配 → 稀疏重建，
-输出与 ORB+EM 流程一致的 (CameraIntrinsics, [CameraPose], sparse_points)。
+输出与 poses.py 自研增量式 SfM 一致的 (CameraIntrinsics, [CameraPose], sparse_points)。
 """
 
 from __future__ import annotations
@@ -26,8 +26,13 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
-def _run_colmap(cmd: List[str], label: str, colmap_bin: str) -> subprocess.CompletedProcess:
-    """执行一条 COLMAP 命令，并正确设置 Qt 插件路径。"""
+def _run_colmap(cmd: List[str], label: str, colmap_bin: str,
+                cwd: Optional[str] = None) -> subprocess.CompletedProcess:
+    """执行一条 COLMAP 命令，并正确设置 Qt 插件路径。
+
+    COLMAP 会把 ``colmap.exe.*.log.*`` 日志文件写到当前工作目录，因此这里通过
+    ``cwd`` 将其固定到工作目录内，避免在调用方当前目录（通常是项目根目录）留下日志文件。
+    """
     logger.info("[COLMAP] %s...", label)
     env = dict(os.environ)
 
@@ -51,7 +56,8 @@ def _run_colmap(cmd: List[str], label: str, colmap_bin: str) -> subprocess.Compl
     creationflags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
 
     result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                            errors="replace", env=env, creationflags=creationflags)
+                            errors="replace", env=env, cwd=cwd,
+                            creationflags=creationflags)
     if result.returncode != 0:
         err = result.stderr.strip() if result.stderr else ""
         msg = f"COLMAP {label} 失败，返回码 {result.returncode}"
@@ -89,16 +95,18 @@ def estimate_poses_with_colmap(
 
     参数：
         frame_paths: 输入帧绝对路径列表。
-        output_dir: COLMAP 中间结果目录。
+        output_dir: 工作根目录；COLMAP 中间结果写入其下 colmap_work/
+            （database.db、sparse/、临时 sorted_images/、logs/）。
         colmap_exe: colmap 可执行文件路径（None 时自动探测）。
+        image_path: 可选的回退图片目录；若某帧不在首帧所在目录，则从该目录查找同名文件。
         max_image_size: 特征提取时图像最大边长。默认 2400，保留小尺度纹理。
         sift_peak_threshold / sift_edge_threshold / sift_max_num_features:
             SIFT 参数。12000 特征匹配质量更好，长序列会拉长运行时间。
         matcher: 'exhaustive'（全对匹配，对无序图像集、帧间距不均更稳）
             或 'sequential'（仅时间相邻帧，视频场景最快）。默认 'exhaustive'。
         matcher_overlap: sequential 匹配器前后重叠窗口。
-        loop_detection: sequential 匹配器启用回环检测（需要 vocabulary tree，
-            否则会卡住，故默认关闭）。
+        loop_detection: sequential 匹配器启用回环检测。当前未接入 vocabulary tree
+            路径参数，开启后 COLMAP 无法加载词袋树，实际不可用，故默认关闭。
 
     返回：
         intrinsics: CameraIntrinsics。
@@ -110,9 +118,7 @@ def estimate_poses_with_colmap(
 
     script_dir = str(Path(__file__).resolve().parent)
 
-    # ------------------------------------------------------------------
     # 定位 COLMAP 可执行文件
-    # ------------------------------------------------------------------
     colmap_exe_path = colmap_exe
     if colmap_exe_path is None:
         bundled_bin = os.path.join(script_dir, "colmap-x64-windows-nocuda", "bin")
@@ -129,20 +135,23 @@ def estimate_poses_with_colmap(
             "  conda install -c conda-forge colmap\n"
             "Or provide colmap_exe='path/to/colmap'"
         )
+    colmap_exe_path = os.path.abspath(colmap_exe_path)
     colmap_bin_dir = os.path.dirname(colmap_exe_path)
 
-    # ------------------------------------------------------------------
     # 目录准备
-    # ------------------------------------------------------------------
-    workdir = Path(output_dir) / "colmap_work"
+    workdir = Path(output_dir).resolve() / "colmap_work"
     workdir.mkdir(parents=True, exist_ok=True)
+    # 每次运行重建 logs/，并作为 COLMAP 的 cwd（日志落到工作目录内，见 _run_colmap）
+    logs_dir = workdir / "logs"
+    if logs_dir.exists():
+        shutil.rmtree(logs_dir, ignore_errors=True)
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    colmap_cwd = str(logs_dir)
     db_path = str(workdir / "database.db")
     sparse_dir = str(workdir / "sparse")
     os.makedirs(sparse_dir, exist_ok=True)
 
-    # ------------------------------------------------------------------
     # 用符号链接（或复制）准备排序后的图像目录：省磁盘 + 顺序可预测
-    # ------------------------------------------------------------------
     tmp_img_dir = str(workdir / "sorted_images")
     if os.path.isdir(tmp_img_dir):
         shutil.rmtree(tmp_img_dir, ignore_errors=True)
@@ -152,9 +161,10 @@ def estimate_poses_with_colmap(
     for idx, p in enumerate(frame_paths):
         name_to_frame_idx[Path(p).name] = idx
 
-    # 按文件名排序，保持 0000.png, 0001.png, ... 的映射
+    # COLMAP 只保留下标名：按文件名排序后重命名为 0000.png…；解析数据库时经
+    # sorted_names + name_to_frame_idx 映回原始帧索引（假定同目录且文件名唯一）。
     sorted_names = sorted(Path(p).name for p in frame_paths)
-    src_dir = Path(frame_paths[0]).parent  # 假定所有帧在同一目录
+    src_dir = Path(frame_paths[0]).parent
     for idx, name in enumerate(sorted_names):
         src = src_dir / name
         if not src.exists() and image_path:
@@ -163,9 +173,6 @@ def estimate_poses_with_colmap(
         _create_symlink_or_copy(str(src), dst)
 
     try:
-        # ------------------------------------------------------------------
-        # 步骤 1：特征提取
-        # ------------------------------------------------------------------
         if os.path.exists(db_path):
             os.remove(db_path)
 
@@ -179,11 +186,9 @@ def estimate_poses_with_colmap(
                "--FeatureExtraction.max_image_size", str(max_image_size),
                "--database_path", db_path,
                "--image_path", tmp_img_dir]
-        _run_colmap(cmd, "特征提取中", colmap_bin_dir)
+        _run_colmap(cmd, "特征提取中", colmap_bin_dir, cwd=colmap_cwd)
 
-        # ------------------------------------------------------------------
         # 从数据库读取 image_id → 原始文件名映射
-        # ------------------------------------------------------------------
         conn = sqlite3.connect(db_path)
         try:
             cursor = conn.cursor()
@@ -203,9 +208,6 @@ def estimate_poses_with_colmap(
         if not id_to_orig_name:
             raise RuntimeError("No valid images found in COLMAP database.")
 
-        # ------------------------------------------------------------------
-        # 步骤 2：匹配
-        # ------------------------------------------------------------------
         if matcher == "sequential":
             # 视频首选：只匹配时间相邻帧，O(n·overlap)，避免弱基线远帧对污染
             matching_cmd = [
@@ -218,11 +220,8 @@ def estimate_poses_with_colmap(
         else:
             matching_cmd = [colmap_exe_path, "exhaustive_matcher",
                             "--database_path", db_path]
-        _run_colmap(matching_cmd, "特征匹配中", colmap_bin_dir)
+        _run_colmap(matching_cmd, "特征匹配中", colmap_bin_dir, cwd=colmap_cwd)
 
-        # ------------------------------------------------------------------
-        # 校验匹配质量
-        # ------------------------------------------------------------------
         conn = sqlite3.connect(db_path)
         try:
             c = conn.cursor()
@@ -238,11 +237,13 @@ def estimate_poses_with_colmap(
             )
             pair_ids = [r[0] for r in c.fetchall()]
             if pair_ids:
-                # pair_id 编码：高 16 位 = image_id1，低 16 位 = image_id2
+                # COLMAP pair_id 编码：image_id1 * 2147483647 + image_id2
                 img_ids = set()
                 for pid in pair_ids:
-                    img_ids.add(pid >> 16)
-                    img_ids.add(pid & 0xFFFF)
+                    if pid <= 0:
+                        continue
+                    img_ids.add(pid // 2147483647)
+                    img_ids.add(pid % 2147483647)
                 n_distinct_imgs = len(img_ids)
             else:
                 n_distinct_imgs = 0
@@ -258,20 +259,14 @@ def estimate_poses_with_colmap(
         finally:
             conn.close()
 
-        # ------------------------------------------------------------------
-        # 步骤 3：Mapper（SfM 重建）
-        # ------------------------------------------------------------------
         cmd = [colmap_exe_path, "mapper",
                "--database_path", db_path,
                "--image_path", tmp_img_dir,
                "--output_path", sparse_dir]
-        _run_colmap(cmd, "Mapper（SfM 重建）", colmap_bin_dir)
+        _run_colmap(cmd, "Mapper（SfM 重建）", colmap_bin_dir, cwd=colmap_cwd)
 
-        # ------------------------------------------------------------------
-        # 步骤 4：挑选最佳子模型。
-        # mapper 可能把场景拆成多个互不连通的子模型；model 0 未必最大。
-        # 把每个模型转成 TXT，选注册图像最多的（并列时比 3D 点数）。
-        # ------------------------------------------------------------------
+        # 挑选最佳子模型：mapper 可能把场景拆成多个互不连通的子模型，model 0 未必最大。
+        # 每个模型转成 TXT 后按 评分 = n_images × 10000 + n_points 取最高（图像数为主，点数加权）。
         model_ids = sorted(
             int(d.name) for d in Path(sparse_dir).iterdir()
             if d.is_dir() and d.name.isdigit()
@@ -293,9 +288,8 @@ def estimate_poses_with_colmap(
                    "--input_path", str(recon_path),
                    "--output_path", txt_dir,
                    "--output_type", "TXT"]
-            _run_colmap(cmd, f"模型转换（model {mid} -> TXT）", colmap_bin_dir)
+            _run_colmap(cmd, f"模型转换（model {mid} -> TXT）", colmap_bin_dir, cwd=colmap_cwd)
 
-            # 评分 = 注册图像数，并列时以 3D 点数打破平局
             n_images = 0
             n_points = 0
             img_txt = os.path.join(txt_dir, "images.txt")
@@ -327,9 +321,7 @@ def estimate_poses_with_colmap(
                 "Please check COLMAP logs or use --pose-estimator opencv."
             )
 
-        # ------------------------------------------------------------------
-        # 步骤 5：解析最优模型的 TXT，并把位姿映射回原始帧索引
-        # ------------------------------------------------------------------
+        # 解析最优模型 TXT，并把位姿映射回原始帧索引
         intrinsics, poses_dict, sparse_points = _parse_colmap_txt(
             best_txt_dir, id_to_orig_name, name_to_frame_idx, len(frame_paths)
         )
@@ -356,10 +348,7 @@ def estimate_poses_with_colmap(
             pass
 
 
-# ------------------------------------------------------------------
 # TXT 解析（images.txt 采用行对逻辑）
-# ------------------------------------------------------------------
-
 def _parse_colmap_txt(
     recon_txt_path: str,
     id_to_orig_name: Dict[int, str],
@@ -430,7 +419,11 @@ def _parse_images_txt(
     id_to_orig_name: Dict[int, str],
     name_to_frame_idx: Dict[str, int],
 ) -> Dict[int, CameraPose]:
-    """按行对（line-pair）解析 images.txt。"""
+    """解析 images.txt，并把位姿映射回原始帧索引。
+
+    正常条目按行对（line-pair）解析：位姿行 + 紧随的 points2D 行（后者跳过）。
+    位姿行字段不足或数值解析失败时直接跳过，不做行对恢复。
+    """
     poses_map: Dict[int, CameraPose] = {}
     with open(path, "r") as f:
         lines = f.readlines()
@@ -441,7 +434,7 @@ def _parse_images_txt(
         i += 1
         if not line or line.startswith("#"):
             continue
-        # 第一行：IMAGE_ID QW QX QY QZ TX TY TZ CAMERA_ID NAME
+        # 位姿行：IMAGE_ID QW QX QY QZ TX TY TZ CAMERA_ID NAME
         parts = line.split(maxsplit=9)
         if len(parts) < 9:
             continue
@@ -449,12 +442,11 @@ def _parse_images_txt(
             image_id = int(parts[0])
             qw, qx, qy, qz = float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4])
             tx, ty, tz = float(parts[5]), float(parts[6]), float(parts[7])
-            # camera_id = int(parts[8])  # 未使用
             name = parts[9] if len(parts) > 9 else ""
 
+            # 以下三个分支都会跳过紧随的 points2D 行
             orig_name = id_to_orig_name.get(image_id)
             if orig_name is None:
-                # 跳过第二行（points2D）
                 if i < len(lines):
                     i += 1
                 continue
@@ -468,7 +460,6 @@ def _parse_images_txt(
             t_cam = np.array([tx, ty, tz])
             poses_map[frame_idx] = CameraPose(R=R_cam.copy(), t=t_cam.copy())
 
-            # 跳过下一行（该图像的 points2D）
             if i < len(lines):
                 i += 1
         except (ValueError, IndexError):

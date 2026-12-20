@@ -1,16 +1,21 @@
 """
-3D 高斯泼溅：核心模块、光栅化器与训练器。纯 PyTorch 实现，无 CUDA 扩展。
-球谐函数最高 3 阶。
+3D 高斯泼溅：核心模块、光栅化器与训练器。
+默认使用 NVRTC 逐瓦片光栅化后端（直接调用 PyTorch 自带 NVRTC 编译，无预编译 CUDA 扩展），
+不可用或异常时自动回退纯 PyTorch 逐像素实现。球谐函数最高 3 阶。
 """
 
 import os
 import gc
+import ctypes
+import glob
+import hashlib
 import logging
 import math
+import re
 import sys
 import threading
 from dataclasses import dataclass, field, replace
-from typing import Optional, List, Dict, Union, Callable
+from typing import Optional, List, Dict, Union, Callable, Tuple
 from collections import OrderedDict
 
 import numpy as np
@@ -131,7 +136,7 @@ class RenderConfig:
 
 
 def _tune_for_gpu(vram_gb: float) -> RenderConfig:
-    """按可用显存分档。"""
+    """纯 PyTorch 回退路径按可用显存分档（保守；NVRTC 路径见 _tune_for_nvrtc）。"""
     if vram_gb < 4:
         return RenderConfig(2048, 3, 150_000, "cuda", vram_gb)
     if vram_gb < 6:
@@ -162,25 +167,140 @@ def _tune_for_cpu(ram_gb: float) -> RenderConfig:
     return RenderConfig(192, 4, 600_000, "cpu", ram_gb)
 
 
+# NVRTC 逐瓦片后端显存预算（GTX 1050 Ti 4GB 实测拟合，含 Adam/SSIM/稠密化瞬时）：
+# 单步峰值 ≈ 16 MiB + 0.00024 MiB/像素 + 0.00112 MiB/高斯；
+# 稠密化瞬时峰值 ≈ 100 MiB + 0.00235 MiB/高斯（按 40% 分裂的最坏情况）。
+_NVRTC_RADIUS_MAX = 16
+_NVRTC_MIN_GAUSSIANS = 10_000
+_NVRTC_MAX_GAUSSIANS = 3_000_000
+_NVRTC_REF_WIDTH = 1920
+_NVRTC_REF_HEIGHT = 1080
+_NVRTC_STEP_BUDGET_FRAC = 0.76
+_NVRTC_DENSIFY_BUDGET_FRAC = 0.72
+_NVRTC_STEP_FIXED_MIB = 16.0
+_NVRTC_STEP_MIB_PER_PIXEL = 0.00024
+_NVRTC_STEP_MIB_PER_GAUSS = 0.00112
+_NVRTC_DENSIFY_FIXED_MIB = 100.0
+_NVRTC_DENSIFY_MIB_PER_GAUSS = 0.00235
+_PYTORCH_FALLBACK_RADIUS_MAX = 3
+
+
+def _resolve_tune_pixels(image_width: Optional[int], image_height: Optional[int]):
+    """返回 (像素数, 显示标签, 是否为实际分辨率)。缺省按 1920×1080 参考估算。"""
+    w = int(image_width) if image_width is not None else 0
+    h = int(image_height) if image_height is not None else 0
+    if w > 0 and h > 0:
+        return float(w) * float(h), f"{w}x{h}", True
+    return (float(_NVRTC_REF_WIDTH * _NVRTC_REF_HEIGHT),
+            f"{_NVRTC_REF_WIDTH}x{_NVRTC_REF_HEIGHT}（参考）", False)
+
+
+def _resolve_tune_device_index(device: Optional[str], device_index: int) -> int:
+    """从 device 字符串（如 cuda:1）解析设备序号；未显式指定时用当前 CUDA 设备或 device_index。"""
+    if device:
+        try:
+            d = torch.device(str(device))
+        except Exception:
+            d = None
+        if d is not None and d.type == "cuda" and d.index is not None:
+            return int(d.index)
+    if device is None or str(device) in ("auto", "cuda"):
+        if int(device_index) == 0:
+            try:
+                return int(torch.cuda.current_device())
+            except Exception:
+                pass
+    return int(device_index)
+
+
+def _tune_for_nvrtc(vram_gb: float, image_width: Optional[int] = None,
+                    image_height: Optional[int] = None):
+    """按可用显存与帧分辨率推导 NVRTC 配置，同时受单步与稠密化峰值约束。"""
+    pixels, pixels_label, pixels_actual = _resolve_tune_pixels(image_width, image_height)
+    usable_mib = float(vram_gb) * 1024.0
+    step_budget = usable_mib * _NVRTC_STEP_BUDGET_FRAC
+    dens_budget = usable_mib * _NVRTC_DENSIFY_BUDGET_FRAC
+    step_fixed = _NVRTC_STEP_FIXED_MIB + _NVRTC_STEP_MIB_PER_PIXEL * pixels
+    cap_step = (step_budget - step_fixed) / _NVRTC_STEP_MIB_PER_GAUSS
+    cap_dens = (dens_budget - _NVRTC_DENSIFY_FIXED_MIB) / _NVRTC_DENSIFY_MIB_PER_GAUSS
+    cap_raw = min(cap_step, cap_dens)
+    limiter = "单步" if cap_step <= cap_dens else "稠密化"
+    cap = int(cap_raw)
+    clamp_note = ""
+    if cap < _NVRTC_MIN_GAUSSIANS:
+        cap = _NVRTC_MIN_GAUSSIANS
+        clamp_note = f"下限 {_NVRTC_MIN_GAUSSIANS}"
+    elif cap > _NVRTC_MAX_GAUSSIANS:
+        cap = _NVRTC_MAX_GAUSSIANS
+        clamp_note = f"上限 {_NVRTC_MAX_GAUSSIANS}"
+    legacy = _tune_for_gpu(vram_gb)
+    cfg = RenderConfig(
+        raster_chunk=legacy.raster_chunk,
+        radius_max=_NVRTC_RADIUS_MAX,
+        max_gaussians=cap,
+        source="cuda-nvrtc",
+        hardware_gb=float(vram_gb),
+    )
+    info = {
+        "pixels_label": pixels_label,
+        "pixels_actual": pixels_actual,
+        "step_fixed_mib": step_fixed,
+        "step_budget_mib": step_budget,
+        "densify_budget_mib": dens_budget,
+        "cap_step": int(cap_step),
+        "cap_densify": int(cap_dens),
+        "limiter": limiter,
+        "clamp_note": clamp_note,
+        "raw_cap": int(cap_raw),
+    }
+    return cfg, info
+
+
 def auto_tune_config(device: Optional[str] = None,
                      vram_gb: Optional[float] = None,
                      ram_gb: Optional[float] = None,
-                     device_index: int = 0) -> RenderConfig:
-    """按训练设备自动推导渲染配置。"""
+                     device_index: int = 0,
+                     image_width: Optional[int] = None,
+                     image_height: Optional[int] = None) -> RenderConfig:
+    """按训练设备、可用显存与帧分辨率自动推导渲染配置。"""
     if device is None or device == "auto":
         use_cuda = torch.cuda.is_available()
     else:
         use_cuda = str(device).startswith("cuda") and torch.cuda.is_available()
 
     if use_cuda:
+        dev_idx = _resolve_tune_device_index(device, device_index)
+        nvrtc_ok, nvrtc_reason = _tile_nvrtc_preflight(dev_idx)
         if vram_gb is None:
-            vram_gb = _detect_gpu_available_memory_gb(device_index)
+            vram_gb = _detect_gpu_available_memory_gb(dev_idx)
+        if nvrtc_ok and vram_gb and vram_gb > 0:
+            cfg, info = _tune_for_nvrtc(vram_gb, image_width, image_height)
+            logger.info(
+                "[AutoTune] 设备=%s 可用显存 %.1fGB 帧 %s → NVRTC: "
+                "raster_chunk=%d radius_max=%d max_span=%d max_gaussians=%d "
+                "(固定开销约 %.0fMiB，%s约束%s)",
+                device or "cuda", cfg.hardware_gb, info["pixels_label"],
+                cfg.raster_chunk, cfg.radius_max, cfg.max_span, cfg.max_gaussians,
+                info["step_fixed_mib"], info["limiter"],
+                f"，按{info['clamp_note']}钳制" if info["clamp_note"] else "",
+            )
+            if not info["pixels_actual"]:
+                logger.info("[AutoTune] 未指定帧分辨率，按 %s 估算；训练时将按实际帧尺寸重算。",
+                            info["pixels_label"])
+            if info["raw_cap"] < _NVRTC_MIN_GAUSSIANS:
+                logger.warning(
+                    "[AutoTune] 帧 %s 固定显存开销约 %.0fMiB 已接近/超过预算，"
+                    "高斯上限取最小值 %d；建议降低 --scale 或减小分辨率。",
+                    info["pixels_label"], info["step_fixed_mib"], _NVRTC_MIN_GAUSSIANS,
+                )
+            return cfg
         if vram_gb and vram_gb > 0:
             cfg = _tune_for_gpu(vram_gb)
             logger.info(
-                "[AutoTune] 设备=%s 可用显存 %.1fGB → "
+                "[AutoTune] 设备=%s 可用显存 %.1fGB → PyTorch 回退档位%s: "
                 "raster_chunk=%d radius_max=%d max_span=%d max_gaussians=%d",
                 device or "cuda", cfg.hardware_gb,
+                f"（NVRTC 不可用：{nvrtc_reason}）" if nvrtc_reason else "",
                 cfg.raster_chunk, cfg.radius_max, cfg.max_span, cfg.max_gaussians,
             )
             return cfg
@@ -469,12 +589,1774 @@ def densify_initial_gaussians(gaussians: Gaussian3D, expansion_factor: int = 8, 
     gaussians.sh_coeffs = new_sh.requires_grad_(True)
 
 
+# ---------- NVRTC 逐瓦片光栅化后端 ----------
+#
+# 直接 ctypes 调用 PyTorch 自带的 NVRTC 把下面的完整 CUDA 源编译为单个 CUBIN，
+# 再通过 CUDA Driver API (cuModuleLoadData + cuLaunchKernel) 加载/启动。
+# 前向：preprocess -> tile_fill -> argsort -> render_fwd
+# 反向：render_bwd -> preprocess_bwd
+# 纯 PyTorch 逐像素实现保留为 _forward_pytorch 回退路径。
+
+_TILE_SIZE = 16
+_TILE_BATCH = 256
+_TILE_KERNEL_NAMES = (
+    "gs_tile_preprocess",
+    "gs_tile_fill",
+    "gs_tile_render_fwd",
+    "gs_tile_render_bwd",
+    "gs_tile_preprocess_bwd",
+)
+
+_TILE_CUDA_SRC = r"""
+#define GS_ALPHA_CAP 0.99999f
+#define GS_C0 0.28209479177387814f
+#define GS_C1 0.4886025119029199f
+#define GS_C2 1.0925484305920792f
+#define GS_C2B 0.9461746957575601f
+#define GS_C2C -0.31539156525252005f
+#define GS_C2D 0.5462742152960396f
+#define GS_C3A 0.5900435899266435f
+#define GS_C3B 2.890611442640554f
+#define GS_C3C 0.4570457994644658f
+#define GS_C3D 0.3731763325901154f
+#define GS_C3E 1.445305721320277f
+
+struct GsTileSplat {
+    float mu_u, mu_v;
+    float iA, iB, iC;
+    float opa;
+    float c0, c1, c2;
+    int xmin, ymin, xmax, ymax;
+    int g;
+};
+
+__device__ __forceinline__ float gs_warp_sum(float v) {
+    v += __shfl_down_sync(0xffffffffu, v, 16);
+    v += __shfl_down_sync(0xffffffffu, v, 8);
+    v += __shfl_down_sync(0xffffffffu, v, 4);
+    v += __shfl_down_sync(0xffffffffu, v, 2);
+    v += __shfl_down_sync(0xffffffffu, v, 1);
+    return v;
+}
+
+__device__ __forceinline__ void gs_mat3_mul(const float* A, const float* B, float* O) {
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            O[i * 3 + j] = A[i * 3 + 0] * B[0 * 3 + j]
+                         + A[i * 3 + 1] * B[1 * 3 + j]
+                         + A[i * 3 + 2] * B[2 * 3 + j];
+        }
+    }
+}
+
+__device__ __forceinline__ void gs_mat3_mul_bt(const float* A, const float* B, float* O) {
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            O[i * 3 + j] = A[i * 3 + 0] * B[j * 3 + 0]
+                         + A[i * 3 + 1] * B[j * 3 + 1]
+                         + A[i * 3 + 2] * B[j * 3 + 2];
+        }
+    }
+}
+
+__device__ __forceinline__ void gs_cov2d(
+    const float* C, const float* R, float x, float y, float z,
+    float fx, float fy, float* Bmat, float* M, float* cov)
+{
+    float RC[9];
+    gs_mat3_mul(R, C, RC);
+    gs_mat3_mul_bt(RC, R, M);
+
+    float z2 = z * z;
+    float B00 = fx / z;
+    float B02 = -fx * x / z2;
+    float B11 = fy / z;
+    float B12 = -fy * y / z2;
+    Bmat[0] = B00; Bmat[1] = 0.0f; Bmat[2] = B02;
+    Bmat[3] = 0.0f; Bmat[4] = B11; Bmat[5] = B12;
+
+    float bm00 = B00 * M[0] + B02 * M[6];
+    float bm01 = B00 * M[1] + B02 * M[7];
+    float bm02 = B00 * M[2] + B02 * M[8];
+    float bm11 = B11 * M[4] + B12 * M[7];
+    float bm12 = B11 * M[5] + B12 * M[8];
+
+    cov[0] = bm00 * B00 + bm02 * B02;
+    cov[1] = bm01 * B11 + bm02 * B12;
+    cov[2] = bm11 * B11 + bm12 * B12;
+}
+
+__device__ __forceinline__ void gs_sh_basis(
+    float x, float y, float z, int deg, float* b)
+{
+    b[0] = GS_C0;
+    if (deg >= 1) {
+        b[1] = GS_C1 * y;
+        b[2] = GS_C1 * z;
+        b[3] = GS_C1 * x;
+    }
+    if (deg >= 2) {
+        b[4] = GS_C2 * x * y;
+        b[5] = GS_C2 * y * z;
+        b[6] = GS_C2B * z * z + GS_C2C;
+        b[7] = GS_C2 * x * z;
+        b[8] = GS_C2D * (x * x - y * y);
+    }
+    if (deg >= 3) {
+        b[9] = GS_C3A * y * (3.0f * x * x - y * y);
+        b[10] = GS_C3B * x * y * z;
+        b[11] = GS_C3C * y * (5.0f * z * z - 1.0f);
+        b[12] = GS_C3D * z * (5.0f * z * z - 3.0f);
+        b[13] = GS_C3C * x * (5.0f * z * z - 1.0f);
+        b[14] = GS_C3E * z * (x * x - y * y);
+        b[15] = GS_C3A * x * (x * x - 3.0f * y * y);
+    }
+}
+
+__device__ __forceinline__ void gs_sh_basis_deriv(
+    float x, float y, float z, int deg, float* b, float* db)
+{
+    b[0] = GS_C0;
+    db[0] = 0.0f; db[1] = 0.0f; db[2] = 0.0f;
+    if (deg >= 1) {
+        b[1] = GS_C1 * y;
+        db[3] = 0.0f; db[4] = GS_C1; db[5] = 0.0f;
+        b[2] = GS_C1 * z;
+        db[6] = 0.0f; db[7] = 0.0f; db[8] = GS_C1;
+        b[3] = GS_C1 * x;
+        db[9] = GS_C1; db[10] = 0.0f; db[11] = 0.0f;
+    }
+    if (deg >= 2) {
+        b[4] = GS_C2 * x * y;
+        db[12] = GS_C2 * y; db[13] = GS_C2 * x; db[14] = 0.0f;
+        b[5] = GS_C2 * y * z;
+        db[15] = 0.0f; db[16] = GS_C2 * z; db[17] = GS_C2 * y;
+        b[6] = GS_C2B * z * z + GS_C2C;
+        db[18] = 0.0f; db[19] = 0.0f; db[20] = 2.0f * GS_C2B * z;
+        b[7] = GS_C2 * x * z;
+        db[21] = GS_C2 * z; db[22] = 0.0f; db[23] = GS_C2 * x;
+        b[8] = GS_C2D * (x * x - y * y);
+        db[24] = 2.0f * GS_C2D * x; db[25] = -2.0f * GS_C2D * y; db[26] = 0.0f;
+    }
+    if (deg >= 3) {
+        b[9] = GS_C3A * y * (3.0f * x * x - y * y);
+        db[27] = 6.0f * GS_C3A * x * y;
+        db[28] = 3.0f * GS_C3A * (x * x - y * y);
+        db[29] = 0.0f;
+        b[10] = GS_C3B * x * y * z;
+        db[30] = GS_C3B * y * z; db[31] = GS_C3B * x * z; db[32] = GS_C3B * x * y;
+        b[11] = GS_C3C * y * (5.0f * z * z - 1.0f);
+        db[33] = 0.0f; db[34] = GS_C3C * (5.0f * z * z - 1.0f); db[35] = 10.0f * GS_C3C * y * z;
+        b[12] = GS_C3D * z * (5.0f * z * z - 3.0f);
+        db[36] = 0.0f; db[37] = 0.0f; db[38] = GS_C3D * (15.0f * z * z - 3.0f);
+        b[13] = GS_C3C * x * (5.0f * z * z - 1.0f);
+        db[39] = GS_C3C * (5.0f * z * z - 1.0f); db[40] = 0.0f; db[41] = 10.0f * GS_C3C * x * z;
+        b[14] = GS_C3E * z * (x * x - y * y);
+        db[42] = 2.0f * GS_C3E * x * z; db[43] = -2.0f * GS_C3E * y * z;
+        db[44] = GS_C3E * (x * x - y * y);
+        b[15] = GS_C3A * x * (x * x - 3.0f * y * y);
+        db[45] = 3.0f * GS_C3A * (x * x - y * y);
+        db[46] = -6.0f * GS_C3A * x * y;
+        db[47] = 0.0f;
+    }
+}
+
+extern "C" __global__ void gs_tile_preprocess(
+    const float* __restrict__ positions,
+    const float* __restrict__ cov3d,
+    const float* __restrict__ sh_coeffs,
+    const float* __restrict__ view_matrix,
+    const float* __restrict__ K,
+    float* __restrict__ mu_u,
+    float* __restrict__ mu_v,
+    float* __restrict__ conic,
+    float* __restrict__ color_out,
+    int* __restrict__ bbox,
+    int* __restrict__ flags,
+    float* __restrict__ depth,
+    int* __restrict__ tile_counts,
+    int* __restrict__ total_valid,
+    int N, int sh_count, int sh_degree,
+    int H, int W, int tiles_x, int tiles_y, int radius_max,
+    int view_cols, int K_cols)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+
+    flags[i] = 0;
+
+    float p0 = positions[3 * i + 0];
+    float p1 = positions[3 * i + 1];
+    float p2 = positions[3 * i + 2];
+
+    float R00 = view_matrix[0 * view_cols + 0];
+    float R01 = view_matrix[0 * view_cols + 1];
+    float R02 = view_matrix[0 * view_cols + 2];
+    float R10 = view_matrix[1 * view_cols + 0];
+    float R11 = view_matrix[1 * view_cols + 1];
+    float R12 = view_matrix[1 * view_cols + 2];
+    float R20 = view_matrix[2 * view_cols + 0];
+    float R21 = view_matrix[2 * view_cols + 1];
+    float R22 = view_matrix[2 * view_cols + 2];
+    float t0 = view_matrix[0 * view_cols + 3];
+    float t1 = view_matrix[1 * view_cols + 3];
+    float t2 = view_matrix[2 * view_cols + 3];
+    float R[9] = {R00, R01, R02, R10, R11, R12, R20, R21, R22};
+
+    float cp0 = R00 * p0 + R01 * p1 + R02 * p2 + t0;
+    float cp1 = R10 * p0 + R11 * p1 + R12 * p2 + t1;
+    float cp2 = R20 * p0 + R21 * p1 + R22 * p2 + t2;
+
+    float fx = K[0];
+    float cx = K[2];
+    float fy = K[K_cols + 1];
+    float cy = K[K_cols + 2];
+
+    float zr = cp2;
+    float z = zr > 0.01f ? zr : 0.01f;
+    float u = fx * (cp0 / z) + cx;
+    float v = fy * (cp1 / z) + cy;
+
+    float C[9];
+#pragma unroll
+    for (int k = 0; k < 9; ++k) C[k] = cov3d[9 * i + k];
+
+    float Bmat[6];
+    float M[9];
+    float cov[3];
+    gs_cov2d(C, R, cp0, cp1, z, fx, fy, Bmat, M, cov);
+    float A = cov[0];
+    float Bb = cov[1];
+    float Cc = cov[2];
+
+    float det = A * Cc - Bb * Bb;
+    float trace = A + Cc;
+    float disc = trace * trace - 4.0f * det;
+    if (disc < 1e-8f) disc = 1e-8f;
+    float sigma = sqrtf(0.5f * (trace + sqrtf(disc)) + 1e-6f);
+    float rceil = ceilf(sigma * 3.0f);
+
+    int rad = 0;
+    if (rceil == rceil) {
+        if (rceil > (float)radius_max) {
+            rad = radius_max;
+        } else if (rceil >= -2147483000.0f && rceil <= 2147483000.0f) {
+            rad = (int)rceil;
+        }
+    }
+    bool valid = (zr > 0.01f) && (rad > 0) && (rad < 1000);
+
+    if (!valid) return;
+
+    atomicAdd(total_valid, 1);
+    flags[i] = 1;
+
+    float ylo = v - (float)rad;
+    if (ylo < 0.0f) ylo = 0.0f;
+    float yhi = v + (float)rad + 1.0f;
+    if (yhi > (float)H) yhi = (float)H;
+    float xlo = u - (float)rad;
+    if (xlo < 0.0f) xlo = 0.0f;
+    float xhi = u + (float)rad + 1.0f;
+    if (xhi > (float)W) xhi = (float)W;
+
+    bool finite_bbox = (ylo == ylo) && (yhi == yhi) && (xlo == xlo) && (xhi == xhi)
+                    && (ylo < 2147483000.0f) && (xlo < 2147483000.0f)
+                    && (yhi > -2147483000.0f) && (xhi > -2147483000.0f);
+    if (!finite_bbox) return;
+
+    int y_min = (int)ylo;
+    int y_max = (int)yhi;
+    int x_min = (int)xlo;
+    int x_max = (int)xhi;
+    if (!(y_min < y_max && x_min < x_max)) return;
+
+    flags[i] = 3;
+    mu_u[i] = u;
+    mu_v[i] = v;
+    bbox[4 * i + 0] = x_min;
+    bbox[4 * i + 1] = y_min;
+    bbox[4 * i + 2] = x_max;
+    bbox[4 * i + 3] = y_max;
+    depth[i] = zr;
+
+    float det_inv = 1.0f / (A * Cc - Bb * Bb + 1e-6f);
+    conic[3 * i + 0] = det_inv * Cc;
+    conic[3 * i + 1] = -det_inv * Bb;
+    conic[3 * i + 2] = det_inv * A;
+
+    // SH color
+    float center0 = -(R00 * t0 + R10 * t1 + R20 * t2);
+    float center1 = -(R01 * t0 + R11 * t1 + R21 * t2);
+    float center2 = -(R02 * t0 + R12 * t1 + R22 * t2);
+    float wx = p0 - center0;
+    float wy = p1 - center1;
+    float wz = p2 - center2;
+    float nw = sqrtf(wx * wx + wy * wy + wz * wz);
+    float den1 = nw > 1e-12f ? nw : 1e-12f;
+    float d1x = wx / den1;
+    float d1y = wy / den1;
+    float d1z = wz / den1;
+    float nd1 = sqrtf(d1x * d1x + d1y * d1y + d1z * d1z);
+    float den2 = nd1 > 1e-12f ? nd1 : 1e-12f;
+    float dx = d1x / den2;
+    float dy = d1y / den2;
+    float dz = d1z / den2;
+
+    float basis[16];
+    gs_sh_basis(dx, dy, dz, sh_degree, basis);
+    int n_basis = (sh_degree + 1) * (sh_degree + 1);
+    int sh_base = i * sh_count * 3;
+    for (int c = 0; c < 3; ++c) {
+        float acc = 0.0f;
+        for (int m = 0; m < n_basis; ++m) {
+            acc += basis[m] * sh_coeffs[sh_base + m * 3 + c];
+        }
+        float val = acc + 0.5f;
+        if (val < 0.0f) val = 0.0f;
+        if (val > 1.0f) val = 1.0f;
+        color_out[3 * i + c] = val;
+    }
+
+    int tx0 = x_min >> 4;
+    int tx1 = (x_max - 1) >> 4;
+    int ty0 = y_min >> 4;
+    int ty1 = (y_max - 1) >> 4;
+    for (int ty = ty0; ty <= ty1; ++ty) {
+        for (int tx = tx0; tx <= tx1; ++tx) {
+            atomicAdd(&tile_counts[ty * tiles_x + tx], 1);
+        }
+    }
+}
+
+extern "C" __global__ void gs_tile_fill(
+    const int* __restrict__ bbox,
+    const int* __restrict__ flags,
+    const float* __restrict__ depth,
+    const int* __restrict__ offsets,
+    int* __restrict__ cursor,
+    int* __restrict__ unsorted_idx,
+    long long* __restrict__ keys,
+    int N, int tiles_x)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    if ((flags[i] & 3) != 3) return;
+
+    int x_min = bbox[4 * i + 0];
+    int y_min = bbox[4 * i + 1];
+    int x_max = bbox[4 * i + 2];
+    int y_max = bbox[4 * i + 3];
+    int tx0 = x_min >> 4;
+    int tx1 = (x_max - 1) >> 4;
+    int ty0 = y_min >> 4;
+    int ty1 = (y_max - 1) >> 4;
+    unsigned int dbits = __float_as_uint(depth[i]);
+    long long low = (long long)(unsigned long long)dbits;
+
+    for (int ty = ty0; ty <= ty1; ++ty) {
+        for (int tx = tx0; tx <= tx1; ++tx) {
+            int t = ty * tiles_x + tx;
+            int pos = offsets[t] + atomicAdd(&cursor[t], 1);
+            keys[pos] = ((long long)t << 32) | low;
+            unsorted_idx[pos] = i;
+        }
+    }
+}
+
+extern "C" __global__ void gs_tile_render_fwd(
+    const float* __restrict__ mu_u,
+    const float* __restrict__ mu_v,
+    const float* __restrict__ conic,
+    const float* __restrict__ color,
+    const float* __restrict__ opacities,
+    const int* __restrict__ bbox,
+    const int* __restrict__ offsets,
+    const int* __restrict__ counts,
+    const int* __restrict__ sorted_idx,
+    const float* __restrict__ background,
+    float* __restrict__ out_color,
+    float* __restrict__ out_alpha,
+    float* __restrict__ out_logT,
+    int H, int W, int tiles_x, int tiles_y)
+{
+    __shared__ GsTileSplat sbatch[256];
+    int tile = blockIdx.x;
+    if (tile >= tiles_x * tiles_y) return;
+
+    int tx = tile % tiles_x;
+    int ty = tile / tiles_x;
+    int tid = threadIdx.x;
+    int lx = tid & 15;
+    int ly = tid >> 4;
+    int px = tx * 16 + lx;
+    int py = ty * 16 + ly;
+    bool in_img = (px < W) && (py < H);
+
+    int start = offsets[tile];
+    int n = counts[tile];
+    float bg0 = background[0];
+    float bg1 = background[1];
+    float bg2 = background[2];
+    float logT = 0.0f;
+    float ar = 0.0f, ag = 0.0f, ab = 0.0f;
+
+    for (int base = 0; base < n; base += 256) {
+        int nb = n - base;
+        if (nb > 256) nb = 256;
+        if (tid < nb) {
+            int g = sorted_idx[start + base + tid];
+            GsTileSplat s;
+            s.mu_u = mu_u[g];
+            s.mu_v = mu_v[g];
+            s.iA = conic[3 * g + 0];
+            s.iB = conic[3 * g + 1];
+            s.iC = conic[3 * g + 2];
+            s.opa = opacities[g];
+            s.c0 = color[3 * g + 0];
+            s.c1 = color[3 * g + 1];
+            s.c2 = color[3 * g + 2];
+            s.xmin = bbox[4 * g + 0];
+            s.ymin = bbox[4 * g + 1];
+            s.xmax = bbox[4 * g + 2];
+            s.ymax = bbox[4 * g + 3];
+            s.g = g;
+            sbatch[tid] = s;
+        }
+        __syncthreads();
+        if (in_img) {
+            for (int k = 0; k < nb; ++k) {
+                GsTileSplat s = sbatch[k];
+                if (px >= s.xmin && px < s.xmax && py >= s.ymin && py < s.ymax) {
+                    float dx = (float)px - s.mu_u;
+                    float dy = (float)py - s.mu_v;
+                    float raw = -(s.iA * dx * dx + 2.0f * s.iB * dx * dy + s.iC * dy * dy) * 0.5f;
+                    float e = raw > 0.0f ? 0.0f : raw;
+                    float a = expf(e) * s.opa;
+                    float a_safe = a < GS_ALPHA_CAP ? a : GS_ALPHA_CAP;
+                    float T = expf(logT > -50.0f ? logT : -50.0f);
+                    float w = a * T;
+                    ar += w * s.c0;
+                    ag += w * s.c1;
+                    ab += w * s.c2;
+                    logT += log1pf(-a_safe);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (in_img) {
+        int p = py * W + px;
+        float alpha = 1.0f - expf(logT > -50.0f ? logT : -50.0f);
+        float inv = 1.0f - alpha;
+        out_color[3 * p + 0] = ar + bg0 * inv;
+        out_color[3 * p + 1] = ag + bg1 * inv;
+        out_color[3 * p + 2] = ab + bg2 * inv;
+        out_alpha[p] = alpha;
+        out_logT[p] = logT;
+    }
+}
+
+extern "C" __global__ void gs_tile_render_bwd(
+    const float* __restrict__ mu_u,
+    const float* __restrict__ mu_v,
+    const float* __restrict__ conic,
+    const float* __restrict__ color,
+    const float* __restrict__ opacities,
+    const int* __restrict__ bbox,
+    const int* __restrict__ offsets,
+    const int* __restrict__ counts,
+    const int* __restrict__ sorted_idx,
+    const float* __restrict__ background,
+    const float* __restrict__ out_alpha,
+    const float* __restrict__ out_logT,
+    const float* __restrict__ grad_color,
+    const float* __restrict__ grad_alpha,
+    float* __restrict__ g_proj,
+    float* __restrict__ g_background,
+    int H, int W, int tiles_x, int tiles_y)
+{
+    __shared__ GsTileSplat sbatch[256];
+    __shared__ float s_red[8][9];
+    __shared__ float s_bg[8][3];
+
+    int tile = blockIdx.x;
+    if (tile >= tiles_x * tiles_y) return;
+
+    int tx = tile % tiles_x;
+    int ty = tile / tiles_x;
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int lx = tid & 15;
+    int ly = tid >> 4;
+    int px = tx * 16 + lx;
+    int py = ty * 16 + ly;
+    bool in_img = (px < W) && (py < H);
+
+    float bg0 = background[0];
+    float bg1 = background[1];
+    float bg2 = background[2];
+
+    float gcr = 0.0f, gcg = 0.0f, gcb = 0.0f;
+    float gA = 0.0f, gL_total = 0.0f, log_remaining = 0.0f;
+    float bg_r = 0.0f, bg_g = 0.0f, bg_b = 0.0f;
+    if (in_img) {
+        int p = py * W + px;
+        if (grad_color) {
+            gcr = grad_color[3 * p + 0];
+            gcg = grad_color[3 * p + 1];
+            gcb = grad_color[3 * p + 2];
+        }
+        float ga = grad_alpha ? grad_alpha[p] : 0.0f;
+        float L = out_logT[p];
+        float Tfin = expf(L > -50.0f ? L : -50.0f);
+        gA = ga - (gcr * bg0 + gcg * bg1 + gcb * bg2);
+        gL_total = (L > -50.0f) ? (-gA * Tfin) : 0.0f;
+        log_remaining = L;
+        float inv_alpha = 1.0f - out_alpha[p];
+        bg_r = gcr * inv_alpha;
+        bg_g = gcg * inv_alpha;
+        bg_b = gcb * inv_alpha;
+    }
+
+    float suffix = 0.0f;
+    int start = offsets[tile];
+    int n = counts[tile];
+    int nb_batches = (n + 255) >> 8;
+    for (int bb = nb_batches - 1; bb >= 0; --bb) {
+        int base = bb * 256;
+        int nb = n - base;
+        if (nb > 256) nb = 256;
+        if (tid < nb) {
+            int g = sorted_idx[start + base + tid];
+            GsTileSplat s;
+            s.mu_u = mu_u[g];
+            s.mu_v = mu_v[g];
+            s.iA = conic[3 * g + 0];
+            s.iB = conic[3 * g + 1];
+            s.iC = conic[3 * g + 2];
+            s.opa = opacities[g];
+            s.c0 = color[3 * g + 0];
+            s.c1 = color[3 * g + 1];
+            s.c2 = color[3 * g + 2];
+            s.xmin = bbox[4 * g + 0];
+            s.ymin = bbox[4 * g + 1];
+            s.xmax = bbox[4 * g + 2];
+            s.ymax = bbox[4 * g + 3];
+            s.g = g;
+            sbatch[tid] = s;
+        }
+        __syncthreads();
+        for (int k = nb - 1; k >= 0; --k) {
+            GsTileSplat s = sbatch[k];
+            float lmu = 0.0f, lmv = 0.0f;
+            float liA = 0.0f, liB = 0.0f, liC = 0.0f;
+            float lopa = 0.0f, lcr = 0.0f, lcg = 0.0f, lcb = 0.0f;
+            if (in_img && px >= s.xmin && px < s.xmax && py >= s.ymin && py < s.ymax) {
+                float dx = (float)px - s.mu_u;
+                float dy = (float)py - s.mu_v;
+                float raw = -(s.iA * dx * dx + 2.0f * s.iB * dx * dy + s.iC * dy * dy) * 0.5f;
+                float e = raw > 0.0f ? 0.0f : raw;
+                float ex = expf(e);
+                float a = ex * s.opa;
+                float a_safe = a < GS_ALPHA_CAP ? a : GS_ALPHA_CAP;
+                float log_ta = log1pf(-a_safe);
+                log_remaining -= log_ta;
+                float S = log_remaining;
+                float T = expf(S > -50.0f ? S : -50.0f);
+                float w = a * T;
+                float maskT = (S > -50.0f) ? 1.0f : 0.0f;
+                float gw = gcr * s.c0 + gcg * s.c1 + gcb * s.c2;
+                float g_logta = gL_total + suffix;
+                float mask_a = (a < GS_ALPHA_CAP) ? 1.0f : 0.0f;
+                float g_a = gw * T + g_logta * (-1.0f / (1.0f - a_safe)) * mask_a;
+                float g_raw = (raw < 0.0f) ? (g_a * a) : 0.0f;
+
+                lmu = g_raw * (s.iA * dx + s.iB * dy);
+                lmv = g_raw * (s.iB * dx + s.iC * dy);
+                liA = g_raw * (-0.5f * dx * dx);
+                liB = g_raw * (-dx * dy);
+                liC = g_raw * (-0.5f * dy * dy);
+                lopa = g_a * ex;
+                lcr = w * gcr;
+                lcg = w * gcg;
+                lcb = w * gcb;
+                suffix += gw * w * maskT;
+            }
+
+            float vals[9] = {lmu, lmv, liA, liB, liC, lopa, lcr, lcg, lcb};
+#pragma unroll
+            for (int j = 0; j < 9; ++j) vals[j] = gs_warp_sum(vals[j]);
+            if (lane == 0) {
+#pragma unroll
+                for (int j = 0; j < 9; ++j) s_red[warp][j] = vals[j];
+            }
+            __syncthreads();
+            if (tid < 9) {
+                float sum = 0.0f;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) sum += s_red[w][tid];
+                atomicAdd(&g_proj[9 * s.g + tid], sum);
+            }
+            __syncthreads();
+        }
+    }
+
+    bg_r = gs_warp_sum(bg_r);
+    bg_g = gs_warp_sum(bg_g);
+    bg_b = gs_warp_sum(bg_b);
+    if (lane == 0) {
+        s_bg[warp][0] = bg_r;
+        s_bg[warp][1] = bg_g;
+        s_bg[warp][2] = bg_b;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float sr = 0.0f, sg = 0.0f, sb = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            sr += s_bg[w][0];
+            sg += s_bg[w][1];
+            sb += s_bg[w][2];
+        }
+        atomicAdd(&g_background[0], sr);
+        atomicAdd(&g_background[1], sg);
+        atomicAdd(&g_background[2], sb);
+    }
+}
+
+extern "C" __global__ void gs_tile_preprocess_bwd(
+    const float* __restrict__ positions,
+    const float* __restrict__ cov3d,
+    const float* __restrict__ sh_coeffs,
+    const float* __restrict__ view_matrix,
+    const float* __restrict__ K,
+    const float* __restrict__ g_proj,
+    float* __restrict__ d_positions,
+    float* __restrict__ d_cov3d,
+    float* __restrict__ d_sh,
+    float* __restrict__ d_opacities,
+    float* __restrict__ d_view,
+    float* __restrict__ d_K,
+    int N, int sh_count, int sh_degree,
+    int view_cols, int K_cols)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+
+    const float* gpi = g_proj + 9 * i;
+    float gmu = gpi[0], gmv = gpi[1];
+    float giA = gpi[2], giB = gpi[3], giC = gpi[4];
+    float gop = gpi[5];
+    float gcr = gpi[6], gcg = gpi[7], gcb = gpi[8];
+    if (gmu == 0.0f && gmv == 0.0f && giA == 0.0f && giB == 0.0f && giC == 0.0f
+        && gop == 0.0f && gcr == 0.0f && gcg == 0.0f && gcb == 0.0f) {
+        return;
+    }
+
+    float p0 = positions[3 * i + 0];
+    float p1 = positions[3 * i + 1];
+    float p2 = positions[3 * i + 2];
+    float C[9];
+#pragma unroll
+    for (int k = 0; k < 9; ++k) C[k] = cov3d[9 * i + k];
+
+    float R00 = view_matrix[0 * view_cols + 0];
+    float R01 = view_matrix[0 * view_cols + 1];
+    float R02 = view_matrix[0 * view_cols + 2];
+    float R10 = view_matrix[1 * view_cols + 0];
+    float R11 = view_matrix[1 * view_cols + 1];
+    float R12 = view_matrix[1 * view_cols + 2];
+    float R20 = view_matrix[2 * view_cols + 0];
+    float R21 = view_matrix[2 * view_cols + 1];
+    float R22 = view_matrix[2 * view_cols + 2];
+    float t0 = view_matrix[0 * view_cols + 3];
+    float t1 = view_matrix[1 * view_cols + 3];
+    float t2 = view_matrix[2 * view_cols + 3];
+    float R[9] = {R00, R01, R02, R10, R11, R12, R20, R21, R22};
+    float t[3] = {t0, t1, t2};
+
+    float cp0 = R00 * p0 + R01 * p1 + R02 * p2 + t0;
+    float cp1 = R10 * p0 + R11 * p1 + R12 * p2 + t1;
+    float cp2 = R20 * p0 + R21 * p1 + R22 * p2 + t2;
+    if (!(cp2 > 0.01f)) return;
+    float z = cp2;
+
+    float fx = K[0];
+    float cx = K[2];
+    float fy = K[K_cols + 1];
+    float cy = K[K_cols + 2];
+
+    float Bmat[6];
+    float M[9];
+    float cov[3];
+    gs_cov2d(C, R, cp0, cp1, z, fx, fy, Bmat, M, cov);
+    float A = cov[0];
+    float Bb = cov[1];
+    float Cc = cov[2];
+    float di = 1.0f / (A * Cc - Bb * Bb + 1e-6f);
+
+    float Ginv = giA * Cc - giB * Bb + giC * A;
+    float ga = giC * di - Ginv * di * di * Cc;
+    float gb = -giB * di + Ginv * di * di * 2.0f * Bb;
+    float gc = giA * di - Ginv * di * di * A;
+
+    // G2 = [[ga, gb], [0, gc]] -> (dA, dB, dC)
+    float GB1[6]; // G2 * B
+    GB1[0] = ga * Bmat[0] + gb * Bmat[3];
+    GB1[1] = ga * Bmat[1] + gb * Bmat[4];
+    GB1[2] = ga * Bmat[2] + gb * Bmat[5];
+    GB1[3] = gc * Bmat[3];
+    GB1[4] = gc * Bmat[4];
+    GB1[5] = gc * Bmat[5];
+    float GB2[6]; // G2^T * B
+    GB2[0] = ga * Bmat[0];
+    GB2[1] = ga * Bmat[1];
+    GB2[2] = ga * Bmat[2];
+    GB2[3] = gb * Bmat[0] + gc * Bmat[3];
+    GB2[4] = gb * Bmat[1] + gc * Bmat[4];
+    GB2[5] = gb * Bmat[2] + gc * Bmat[5];
+
+    // gB = G2 * B * M^T + G2^T * B * M
+    float gB[6];
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+#pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            float t1v = 0.0f, t2v = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 3; ++j) {
+                t1v += GB1[p * 3 + j] * M[k * 3 + j];
+                t2v += GB2[p * 3 + j] * M[j * 3 + k];
+            }
+            gB[p * 3 + k] = t1v + t2v;
+        }
+    }
+
+    // gM = B^T * G2 * B = B^T * GB1
+    float gM[9];
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            gM[k * 3 + j] = Bmat[0 * 3 + k] * GB1[0 * 3 + j]
+                          + Bmat[1 * 3 + k] * GB1[1 * 3 + j];
+        }
+    }
+
+    // gC = R^T * gM * R
+    float Rt[9] = {R00, R10, R20, R01, R11, R21, R02, R12, R22};
+    float tmpM[9];
+    gs_mat3_mul(Rt, gM, tmpM);
+    float gC[9];
+    gs_mat3_mul(tmpM, R, gC);
+#pragma unroll
+    for (int k = 0; k < 9; ++k) d_cov3d[9 * i + k] = gC[k];
+
+    // gR = gM * R * C^T + gM^T * R * C
+    float gMR[9];
+    gs_mat3_mul(gM, R, gMR);
+    float termA[9];
+    gs_mat3_mul_bt(gMR, C, termA);
+    float gMt[9] = {gM[0], gM[3], gM[6], gM[1], gM[4], gM[7], gM[2], gM[5], gM[8]};
+    float gMtR[9];
+    gs_mat3_mul(gMt, R, gMtR);
+    float termB[9];
+    gs_mat3_mul(gMtR, C, termB);
+    float gR[9];
+#pragma unroll
+    for (int k = 0; k < 9; ++k) gR[k] = termA[k] + termB[k];
+
+    float gB00 = gB[0];
+    float gB02 = gB[2];
+    float gB11 = gB[4];
+    float gB12 = gB[5];
+    float z2 = z * z;
+    float z3 = z2 * z;
+    float g_fx = gB00 / z + gB02 * (-cp0 / z2);
+    float g_fy = gB11 / z + gB12 * (-cp1 / z2);
+    float g_x = gB02 * (-fx / z2);
+    float g_y = gB12 * (-fy / z2);
+    float g_z = gB00 * (-fx / z2) + gB02 * (2.0f * fx * cp0 / z3)
+              + gB11 * (-fy / z2) + gB12 * (2.0f * fy * cp1 / z3);
+
+    g_fx += gmu * (cp0 / z);
+    g_fy += gmv * (cp1 / z);
+    float g_cx = gmu;
+    float g_cy = gmv;
+    g_x += gmu * (fx / z);
+    g_y += gmv * (fy / z);
+    g_z += -gmu * fx * cp0 / z2 - gmv * fy * cp1 / z2;
+
+    d_opacities[i] = gop;
+
+    // SH backward
+    float center0 = -(R00 * t0 + R10 * t1 + R20 * t2);
+    float center1 = -(R01 * t0 + R11 * t1 + R21 * t2);
+    float center2 = -(R02 * t0 + R12 * t1 + R22 * t2);
+    float wx = p0 - center0;
+    float wy = p1 - center1;
+    float wz = p2 - center2;
+    float nw = sqrtf(wx * wx + wy * wy + wz * wz);
+    float den1 = nw > 1e-12f ? nw : 1e-12f;
+    float d1x = wx / den1;
+    float d1y = wy / den1;
+    float d1z = wz / den1;
+    float nd1 = sqrtf(d1x * d1x + d1y * d1y + d1z * d1z);
+    float den2 = nd1 > 1e-12f ? nd1 : 1e-12f;
+    float d2x = d1x / den2;
+    float d2y = d1y / den2;
+    float d2z = d1z / den2;
+
+    int Msz = (sh_degree + 1) * (sh_degree + 1);
+    int sh_base = i * sh_count * 3;
+    float gd2x = 0.0f, gd2y = 0.0f, gd2z = 0.0f;
+
+    if (sh_degree == 0) {
+        float sh0 = sh_coeffs[sh_base + 0];
+        float sh1 = sh_coeffs[sh_base + 1];
+        float sh2 = sh_coeffs[sh_base + 2];
+        float r0 = sh0 * GS_C0 + 0.5f;
+        float r1 = sh1 * GS_C0 + 0.5f;
+        float r2 = sh2 * GS_C0 + 0.5f;
+        float gu0 = (r0 > 0.0f && r0 < 1.0f) ? gcr : 0.0f;
+        float gu1 = (r1 > 0.0f && r1 < 1.0f) ? gcg : 0.0f;
+        float gu2 = (r2 > 0.0f && r2 < 1.0f) ? gcb : 0.0f;
+        d_sh[sh_base + 0] = GS_C0 * gu0;
+        d_sh[sh_base + 1] = GS_C0 * gu1;
+        d_sh[sh_base + 2] = GS_C0 * gu2;
+    } else {
+        float basis[16];
+        float dbasis[48];
+        gs_sh_basis_deriv(d2x, d2y, d2z, sh_degree, basis, dbasis);
+        float g_un[3];
+        float gcol[3] = {gcr, gcg, gcb};
+        for (int c = 0; c < 3; ++c) {
+            float acc = 0.0f;
+            for (int m = 0; m < Msz; ++m) {
+                acc += basis[m] * sh_coeffs[sh_base + m * 3 + c];
+            }
+            float uc = acc + 0.5f;
+            g_un[c] = (uc > 0.0f && uc < 1.0f) ? gcol[c] : 0.0f;
+        }
+        for (int m = 0; m < Msz; ++m) {
+            float s0 = sh_coeffs[sh_base + m * 3 + 0];
+            float s1 = sh_coeffs[sh_base + m * 3 + 1];
+            float s2 = sh_coeffs[sh_base + m * 3 + 2];
+            d_sh[sh_base + m * 3 + 0] = basis[m] * g_un[0];
+            d_sh[sh_base + m * 3 + 1] = basis[m] * g_un[1];
+            d_sh[sh_base + m * 3 + 2] = basis[m] * g_un[2];
+            float gb = g_un[0] * s0 + g_un[1] * s1 + g_un[2] * s2;
+            gd2x += gb * dbasis[m * 3 + 0];
+            gd2y += gb * dbasis[m * 3 + 1];
+            gd2z += gb * dbasis[m * 3 + 2];
+        }
+    }
+
+    float gd1x, gd1y, gd1z;
+    if (nd1 > 1e-12f) {
+        float dot = d2x * gd2x + d2y * gd2y + d2z * gd2z;
+        gd1x = (gd2x - d2x * dot) / nd1;
+        gd1y = (gd2y - d2y * dot) / nd1;
+        gd1z = (gd2z - d2z * dot) / nd1;
+    } else {
+        gd1x = gd2x / 1e-12f;
+        gd1y = gd2y / 1e-12f;
+        gd1z = gd2z / 1e-12f;
+    }
+    float gwx, gwy, gwz;
+    if (nw > 1e-12f) {
+        float dot = d1x * gd1x + d1y * gd1y + d1z * gd1z;
+        gwx = (gd1x - d1x * dot) / nw;
+        gwy = (gd1y - d1y * dot) / nw;
+        gwz = (gd1z - d1z * dot) / nw;
+    } else {
+        gwx = gd1x / 1e-12f;
+        gwy = gd1y / 1e-12f;
+        gwz = gd1z / 1e-12f;
+    }
+    float gc0 = -gwx, gc1 = -gwy, gc2 = -gwz;
+
+    float gcp0 = g_x, gcp1 = g_y, gcp2 = g_z;
+    float gcp[3] = {gcp0, gcp1, gcp2};
+    float gw[3] = {gwx, gwy, gwz};
+    float gcent[3] = {gc0, gc1, gc2};
+    float gp[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        gp[j] = gcp[0] * R[0 * 3 + j] + gcp[1] * R[1 * 3 + j]
+              + gcp[2] * R[2 * 3 + j] + gw[j];
+        d_positions[3 * i + j] = gp[j];
+    }
+
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            float val = gR[k * 3 + j] + gcp[k] * positions[3 * i + j] - t[k] * gcent[j];
+            atomicAdd(&d_view[k * view_cols + j], val);
+        }
+        float tval = gcp[k] - (R[k * 3 + 0] * gcent[0]
+                             + R[k * 3 + 1] * gcent[1]
+                             + R[k * 3 + 2] * gcent[2]);
+        atomicAdd(&d_view[k * view_cols + 3], tval);
+    }
+
+    atomicAdd(&d_K[0 * K_cols + 0], g_fx);
+    atomicAdd(&d_K[1 * K_cols + 1], g_fy);
+    atomicAdd(&d_K[0 * K_cols + 2], g_cx);
+    atomicAdd(&d_K[1 * K_cols + 2], g_cy);
+}
+"""
+
+_TILE_CUDA_SRC = _TILE_CUDA_SRC.replace("\r\n", "\n")
+_TILE_SOURCE_SHA256 = hashlib.sha256(_TILE_CUDA_SRC.encode("utf-8")).hexdigest()
+
+# ---------- NVRTC 运行时、缓存与驱动封装 ----------
+
+_TILE_BACKEND_LOCK = threading.RLock()
+_TILE_RUNTIME: Optional["_TileRuntime"] = None
+_TILE_MODULES: Dict[Tuple, "_TileModule"] = {}
+_TILE_CTX_ANCHORS: Dict[int, torch.Tensor] = {}
+_TILE_PRIMARY_CTX: Dict[int, int] = {}
+_TILE_PREFLIGHT_CACHE: Dict[Tuple[int, str], Tuple[bool, str]] = {}
+
+
+def _tile_get_runtime() -> "_TileRuntime":
+    global _TILE_RUNTIME
+    if _TILE_RUNTIME is None:
+        _TILE_RUNTIME = _TileRuntime()
+    return _TILE_RUNTIME
+
+
+def _tile_nvrtc_preflight(device_index: int = 0) -> Tuple[bool, str]:
+    """预检 NVRTC 逐瓦片后端能否用于当前设备（不编译 CUBIN）。返回 (可用, 原因)。"""
+    raw = os.environ.get("GAUSSIAN_RASTER_BACKEND", "auto")
+    mode = str(raw).strip().lower() or "auto"
+    if mode == "pytorch":
+        return False, "GAUSSIAN_RASTER_BACKEND=pytorch"
+    if not torch.cuda.is_available():
+        return False, "CUDA 不可用"
+    key = (int(device_index), mode)
+    cached = _TILE_PREFLIGHT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    ok = False
+    reason = ""
+    try:
+        with _TILE_BACKEND_LOCK:
+            rt = _tile_get_runtime()
+        major, minor = torch.cuda.get_device_capability(int(device_index))
+        sm_int = int(major) * 10 + int(minor)
+        if sm_int in rt.nvrtc.supported_archs:
+            ok = True
+        else:
+            reason = f"sm_{sm_int} 不在 NVRTC 支持列表 {rt.nvrtc.supported_archs}"
+    except Exception as exc:
+        reason = str(exc) or type(exc).__name__
+    result = (ok, reason)
+    _TILE_PREFLIGHT_CACHE[key] = result
+    return result
+
+
+class _TileNvrtcError(RuntimeError):
+    pass
+
+
+class _TileDriverError(RuntimeError):
+    pass
+
+
+def _tile_gpu_slug(name: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9]", "_", str(name or ""))
+    return slug or "GPU"
+
+
+def _tile_cache_root() -> str:
+    env_root = os.environ.get("GAUSSIAN_NVRTC_CACHE_DIR")
+    if env_root:
+        return os.path.abspath(os.path.expanduser(env_root))
+    # 默认缓存根为项目目录（gaussian.py 所在目录），实际 CUBIN 写入其下 gs_tile_raster/。
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def _tile_cache_dir() -> str:
+    return os.path.join(_tile_cache_root(), "gs_tile_raster")
+
+
+def _tile_load_nvrtc_lib():
+    errors: List[str] = []
+    major = 12
+    if torch.version.cuda:
+        try:
+            major = int(str(torch.version.cuda).split(".")[0])
+        except Exception:
+            pass
+    torch_lib = os.path.join(os.path.dirname(os.path.abspath(torch.__file__)), "lib")
+    candidates: List[str] = []
+
+    if sys.platform == "win32":
+        primary = os.path.join(torch_lib, f"nvrtc64_{major}0_0.dll")
+        if os.path.exists(primary):
+            try:
+                return ctypes.CDLL(primary)
+            except OSError as exc:
+                errors.append(f"{primary}: {exc}")
+        try:
+            from torch.cuda._utils import _get_nvrtc_library  # type: ignore
+            return _get_nvrtc_library()
+        except Exception as exc:
+            errors.append(f"torch._get_nvrtc_library: {exc}")
+        candidates += sorted(glob.glob(os.path.join(torch_lib, "nvrtc64_*_0.dll")))
+        for root in (os.environ.get("CUDA_HOME"), os.environ.get("CUDA_PATH")):
+            if root:
+                candidates.append(os.path.join(root, "bin", f"nvrtc64_{major}0_0.dll"))
+                candidates += sorted(glob.glob(os.path.join(root, "bin", "nvrtc64_*_0.dll")))
+        candidates += [f"nvrtc64_{major}0_0.dll", "nvrtc64_120_0.dll"]
+    elif sys.platform.startswith("linux"):
+        primary = os.path.join(torch_lib, f"libnvrtc.so.{major}")
+        if os.path.exists(primary):
+            try:
+                return ctypes.CDLL(primary)
+            except OSError as exc:
+                errors.append(f"{primary}: {exc}")
+        try:
+            from torch.cuda._utils import _get_nvrtc_library  # type: ignore
+            return _get_nvrtc_library()
+        except Exception as exc:
+            errors.append(f"torch._get_nvrtc_library: {exc}")
+        candidates += sorted(glob.glob(os.path.join(torch_lib, "libnvrtc*.so*")))
+        for root in (os.environ.get("CUDA_HOME"), os.environ.get("CUDA_PATH")):
+            if root:
+                for sub in ("lib64", "lib", "targets/x86_64-linux/lib"):
+                    d = os.path.join(root, sub)
+                    candidates.append(os.path.join(d, f"libnvrtc.so.{major}"))
+                    candidates.append(os.path.join(d, "libnvrtc.so"))
+        candidates += [f"libnvrtc.so.{major}", "libnvrtc.so"]
+
+    seen = set()
+    for cand in candidates:
+        if cand in seen:
+            continue
+        seen.add(cand)
+        if os.path.isabs(cand) and not os.path.exists(cand):
+            continue
+        try:
+            return ctypes.CDLL(cand)
+        except OSError as exc:
+            errors.append(f"{cand}: {exc}")
+    raise RuntimeError("无法加载 NVRTC 库: " + "; ".join(errors))
+
+
+def _tile_load_driver_lib():
+    if sys.platform == "win32":
+        names = ["nvcuda.dll"]
+    elif sys.platform.startswith("linux"):
+        names = ["libcuda.so.1", "libcuda.so"]
+    else:
+        raise RuntimeError(f"CUDA Driver API 不支持当前平台: {sys.platform}")
+    errors: List[str] = []
+    for name in names:
+        try:
+            return ctypes.CDLL(name)
+        except OSError as exc:
+            errors.append(f"{name}: {exc}")
+    raise RuntimeError("无法加载 CUDA 驱动库: " + "; ".join(errors))
+
+
+class _TileNvrtc:
+    def __init__(self, lib):
+        self.lib = lib
+        self._bind()
+        self.version = self._query_version()
+        self.supported_archs = self._query_supported_archs()
+
+    def _bind(self) -> None:
+        d = self.lib
+        u = ctypes.c_void_p
+        c_int_p = ctypes.POINTER(ctypes.c_int)
+        sz_p = ctypes.POINTER(ctypes.c_size_t)
+        c_char_p = ctypes.c_char_p
+        c_char_pp = ctypes.POINTER(ctypes.c_char_p)
+
+        def bind(name, argtypes, restype=ctypes.c_int):
+            fn = getattr(d, name)
+            fn.argtypes = argtypes
+            fn.restype = restype
+            return fn
+
+        bind("nvrtcVersion", [c_int_p, c_int_p])
+        bind("nvrtcGetErrorString", [ctypes.c_int], c_char_p)
+        bind("nvrtcCreateProgram", [ctypes.POINTER(u), c_char_p, c_char_p,
+                                    ctypes.c_int, c_char_pp, c_char_pp])
+        bind("nvrtcDestroyProgram", [ctypes.POINTER(u)])
+        bind("nvrtcCompileProgram", [u, ctypes.c_int, c_char_pp])
+        bind("nvrtcGetProgramLogSize", [u, sz_p])
+        bind("nvrtcGetProgramLog", [u, u])
+        bind("nvrtcGetCUBINSize", [u, sz_p])
+        bind("nvrtcGetCUBIN", [u, u])
+        bind("nvrtcGetNumSupportedArchs", [c_int_p])
+        bind("nvrtcGetSupportedArchs", [c_int_p])
+
+    def _result_name(self, code: int) -> str:
+        try:
+            raw = self.lib.nvrtcGetErrorString(int(code))
+            if raw:
+                return raw.decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        return f"NVRTC_RESULT_{code}"
+
+    def _query_version(self) -> Tuple[int, int]:
+        maj, mn = ctypes.c_int(0), ctypes.c_int(0)
+        rc = self.lib.nvrtcVersion(ctypes.byref(maj), ctypes.byref(mn))
+        if rc != 0:
+            raise _TileNvrtcError(f"nvrtcVersion 失败: {self._result_name(rc)} ({rc})")
+        return int(maj.value), int(mn.value)
+
+    def _query_supported_archs(self) -> List[int]:
+        n = ctypes.c_int(0)
+        rc = self.lib.nvrtcGetNumSupportedArchs(ctypes.byref(n))
+        if rc != 0 or n.value <= 0:
+            return []
+        arr = (ctypes.c_int * n.value)()
+        rc = self.lib.nvrtcGetSupportedArchs(arr)
+        if rc != 0:
+            return []
+        return [int(x) for x in arr]
+
+    def _get_log(self, prog) -> str:
+        size = ctypes.c_size_t(0)
+        rc = self.lib.nvrtcGetProgramLogSize(prog, ctypes.byref(size))
+        if rc != 0 or size.value == 0:
+            return ""
+        buf = ctypes.create_string_buffer(size.value)
+        rc = self.lib.nvrtcGetProgramLog(prog, ctypes.cast(buf, ctypes.c_void_p))
+        if rc != 0:
+            return ""
+        return buf.raw.rstrip(b"\x00").decode("utf-8", errors="replace")
+
+    def compile_cubin(self, source: str, cc: int) -> bytes:
+        src_b = source.encode("utf-8")
+        prog = ctypes.c_void_p()
+        rc = self.lib.nvrtcCreateProgram(
+            ctypes.byref(prog), src_b, b"gs_tile_raster.cu", 0, None, None)
+        if rc != 0:
+            raise _TileNvrtcError(
+                f"nvrtcCreateProgram 失败: {self._result_name(rc)} ({rc})")
+        try:
+            opts = [f"--gpu-architecture=sm_{int(cc)}", "--std=c++17"]
+            opt_bytes = [o.encode("utf-8") for o in opts]
+            opt_arr = (ctypes.c_char_p * len(opt_bytes))(*opt_bytes)
+            rc = self.lib.nvrtcCompileProgram(prog, len(opt_bytes), opt_arr)
+            log = self._get_log(prog)
+            if rc != 0:
+                msg = f"nvrtcCompileProgram 失败: {self._result_name(rc)} ({rc})"
+                if log.strip():
+                    msg += "\n--- NVRTC log ---\n" + log.rstrip()
+                raise _TileNvrtcError(msg)
+
+            size = ctypes.c_size_t(0)
+            rc = self.lib.nvrtcGetCUBINSize(prog, ctypes.byref(size))
+            if rc != 0:
+                raise _TileNvrtcError(
+                    f"nvrtcGetCUBINSize 失败: {self._result_name(rc)} ({rc})")
+            if size.value == 0:
+                raise _TileNvrtcError("nvrtcGetCUBIN 返回空 CUBIN")
+            buf = ctypes.create_string_buffer(size.value)
+            rc = self.lib.nvrtcGetCUBIN(prog, ctypes.cast(buf, ctypes.c_void_p))
+            if rc != 0:
+                raise _TileNvrtcError(
+                    f"nvrtcGetCUBIN 失败: {self._result_name(rc)} ({rc})")
+            return buf.raw[:size.value]
+        finally:
+            if prog.value:
+                try:
+                    self.lib.nvrtcDestroyProgram(ctypes.byref(prog))
+                except Exception:
+                    pass
+
+
+class _TileDriver:
+    def __init__(self, lib):
+        self.lib = lib
+        self._bind()
+        self.version = self._query_version()
+
+    def _bind(self) -> None:
+        d = self.lib
+        c_int = ctypes.c_int
+        c_int_p = ctypes.POINTER(c_int)
+        c_void_p = ctypes.c_void_p
+        c_void_pp = ctypes.POINTER(c_void_p)
+        c_char_p = ctypes.c_char_p
+
+        def bind(name, argtypes, restype=c_int):
+            fn = getattr(d, name)
+            fn.argtypes = argtypes
+            fn.restype = restype
+            return fn
+
+        bind("cuDriverGetVersion", [c_int_p])
+        bind("cuGetErrorName", [c_int, ctypes.POINTER(c_char_p)])
+        bind("cuGetErrorString", [c_int, ctypes.POINTER(c_char_p)])
+        bind("cuCtxGetCurrent", [c_void_pp])
+        bind("cuCtxGetDevice", [c_int_p])
+        bind("cuDevicePrimaryCtxRetain", [c_void_pp, c_int])
+        bind("cuCtxSetCurrent", [c_void_p])
+        bind("cuModuleLoadData", [c_void_pp, c_void_p])
+        bind("cuModuleGetFunction", [c_void_pp, c_void_p, c_char_p])
+        bind("cuModuleUnload", [c_void_p])
+        bind("cuLaunchKernel", [
+            c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
+            ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
+            c_void_p, c_void_pp, c_void_pp,
+        ])
+
+    def _query_version(self) -> int:
+        v = ctypes.c_int(0)
+        try:
+            rc = self.lib.cuDriverGetVersion(ctypes.byref(v))
+            if rc == 0:
+                return int(v.value)
+        except Exception:
+            pass
+        return -1
+
+    @property
+    def driver_version_str(self) -> str:
+        v = self.version
+        if v < 0:
+            return "unknown"
+        return f"{v // 1000}.{(v % 1000) // 10}"
+
+    def error_info(self, code: int) -> Tuple[str, str]:
+        name, desc = "UNKNOWN", ""
+        try:
+            p = ctypes.c_char_p()
+            if self.lib.cuGetErrorName(int(code), ctypes.byref(p)) == 0 and p.value:
+                name = p.value.decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        try:
+            p = ctypes.c_char_p()
+            if self.lib.cuGetErrorString(int(code), ctypes.byref(p)) == 0 and p.value:
+                desc = p.value.decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        return name, desc
+
+    def raise_error(self, code: int, operation: str):
+        name, desc = self.error_info(int(code))
+        msg = f"CUDA驱动 {operation} 失败: {name} ({code})"
+        if desc:
+            msg += f" - {desc}"
+        raise _TileDriverError(msg)
+
+    def load_module(self, cubin: bytes):
+        buf = ctypes.create_string_buffer(cubin, len(cubin))
+        module = ctypes.c_void_p()
+        rc = self.lib.cuModuleLoadData(
+            ctypes.byref(module), ctypes.cast(buf, ctypes.c_void_p))
+        if rc != 0:
+            self.raise_error(rc, "cuModuleLoadData")
+        return module, buf
+
+    def unload_module(self, module) -> None:
+        try:
+            self.lib.cuModuleUnload(module)
+        except Exception:
+            pass
+
+    def get_function(self, module, name: str) -> int:
+        fn = ctypes.c_void_p()
+        rc = self.lib.cuModuleGetFunction(
+            ctypes.byref(fn), module, name.encode("utf-8"))
+        if rc != 0:
+            self.raise_error(rc, f"cuModuleGetFunction({name})")
+        return int(fn.value or 0)
+
+    @staticmethod
+    def _dims(value) -> Tuple[int, int, int]:
+        if isinstance(value, int):
+            return int(value), 1, 1
+        vals = tuple(int(v) for v in value)
+        if len(vals) == 1:
+            vals = (vals[0], 1, 1)
+        elif len(vals) == 2:
+            vals = (vals[0], vals[1], 1)
+        elif len(vals) != 3:
+            raise ValueError(f"非法 grid/block 维度: {value!r}")
+        return vals
+
+    def launch(self, func: int, grid, block, args, stream: int) -> None:
+        gx, gy, gz = self._dims(grid)
+        bx, by, bz = self._dims(block)
+        keep = []
+        ptrs = (ctypes.c_void_p * len(args))()
+        for idx, arg in enumerate(args):
+            if isinstance(arg, torch.Tensor):
+                if not arg.is_cuda:
+                    raise ValueError("kernel 指针参数必须是 CUDA tensor")
+                obj = ctypes.c_void_p(arg.data_ptr())
+            elif arg is None:
+                obj = ctypes.c_void_p(0)
+            elif isinstance(arg, (ctypes.c_int32, ctypes.c_int64, ctypes.c_uint32,
+                                  ctypes.c_uint64, ctypes.c_float, ctypes.c_double,
+                                  ctypes.c_void_p)):
+                obj = arg
+            elif isinstance(arg, bool):
+                obj = ctypes.c_int32(1 if arg else 0)
+            elif isinstance(arg, int):
+                if -(2 ** 31) <= arg < 2 ** 31:
+                    obj = ctypes.c_int32(arg)
+                else:
+                    obj = ctypes.c_int64(arg)
+            elif isinstance(arg, float):
+                obj = ctypes.c_float(arg)
+            else:
+                raise TypeError(f"不支持的 kernel 参数类型: {type(arg)!r}")
+            keep.append(obj)
+            ptrs[idx] = ctypes.cast(ctypes.pointer(obj), ctypes.c_void_p)
+        hstream = ctypes.c_void_p(int(stream)) if stream else None
+        rc = self.lib.cuLaunchKernel(
+            ctypes.c_void_p(int(func)), gx, gy, gz, bx, by, bz, 0,
+            hstream, ptrs, None)
+        if rc != 0:
+            self.raise_error(rc, "cuLaunchKernel")
+
+
+class _TileRuntime:
+    def __init__(self):
+        self.nvrtc = _TileNvrtc(_tile_load_nvrtc_lib())
+        self.driver = _TileDriver(_tile_load_driver_lib())
+        if self.driver.version < 0:
+            raise RuntimeError("无法通过 cuDriverGetVersion 获取 CUDA 驱动版本")
+        cuda_ver = torch.version.cuda
+        if not cuda_ver:
+            raise RuntimeError("当前 PyTorch 没有 CUDA 版本信息")
+        try:
+            expected_major = int(str(cuda_ver).split(".")[0])
+        except Exception:
+            expected_major = None
+        if expected_major is not None and self.nvrtc.version[0] != expected_major:
+            raise RuntimeError(
+                f"NVRTC 主版本 {self.nvrtc.version[0]} 与 torch CUDA {cuda_ver} 不一致")
+
+
+class _TileModule:
+    __slots__ = ("driver", "module", "functions", "image_buffer", "cache_path")
+
+    def __init__(self, driver: _TileDriver, module, functions: Dict[str, int],
+                 image_buffer, cache_path: str):
+        self.driver = driver
+        self.module = module
+        self.functions = functions
+        self.image_buffer = image_buffer
+        self.cache_path = cache_path
+
+    def launch(self, name: str, grid, block, args, stream: int) -> None:
+        self.driver.launch(self.functions[name], grid, block, args, stream)
+
+
+def _tile_enter_device(device_index: int) -> int:
+    try:
+        prev = int(torch.cuda.current_device())
+    except Exception:
+        prev = int(device_index)
+    if prev != int(device_index):
+        torch.cuda.set_device(int(device_index))
+    return prev
+
+
+def _tile_exit_device(prev: int, device_index: int) -> None:
+    if int(prev) != int(device_index):
+        try:
+            torch.cuda.set_device(int(prev))
+        except Exception:
+            pass
+
+
+def _tile_ensure_context(driver: _TileDriver, device_index: int) -> None:
+    def _ctx_matches() -> bool:
+        ctx = ctypes.c_void_p()
+        rc = driver.lib.cuCtxGetCurrent(ctypes.byref(ctx))
+        if rc != 0 or not ctx.value:
+            return False
+        cur_dev = ctypes.c_int(-1)
+        rc = driver.lib.cuCtxGetDevice(ctypes.byref(cur_dev))
+        return rc == 0 and int(cur_dev.value) == int(device_index)
+
+    if _ctx_matches():
+        return
+    if int(torch.cuda.current_device()) != int(device_index):
+        torch.cuda.set_device(int(device_index))
+    key = int(device_index)
+    # 在当前线程分配一个锚点 tensor，让 PyTorch 把该设备的主上下文绑定为当前上下文。
+    _TILE_CTX_ANCHORS[key] = torch.empty(1, device=torch.device("cuda", key))
+    if _ctx_matches():
+        return
+    # 缓存分配器命中时 torch.empty 可能不触发 CUDA runtime 调用，当前线程仍无上下文
+    # （典型场景：autograd 反向工作线程首次进入本函数）。显式取出 PyTorch 使用的主
+    # 上下文并绑定到当前线程，避免依赖分配器是否恰好触发 runtime 初始化。
+    ctx_val = _TILE_PRIMARY_CTX.get(key)
+    if not ctx_val:
+        ctx = ctypes.c_void_p()
+        rc = driver.lib.cuDevicePrimaryCtxRetain(ctypes.byref(ctx), ctypes.c_int(key))
+        if rc != 0:
+            driver.raise_error(rc, "cuDevicePrimaryCtxRetain")
+        if not ctx.value:
+            raise RuntimeError(f"无法获取设备 {key} 的主 CUDA 上下文")
+        ctx_val = int(ctx.value)
+        _TILE_PRIMARY_CTX[key] = ctx_val
+    rc = driver.lib.cuCtxSetCurrent(ctypes.c_void_p(ctx_val))
+    if rc != 0:
+        driver.raise_error(rc, "cuCtxSetCurrent")
+    if not _ctx_matches():
+        raise RuntimeError(f"当前线程未能绑定到设备 {device_index} 的 CUDA 上下文")
+
+
+def _tile_load_module_bytes(driver: _TileDriver, cubin: bytes,
+                            names: Tuple[str, ...]):
+    module, buf = driver.load_module(cubin)
+    funcs: Dict[str, int] = {}
+    try:
+        for name in names:
+            funcs[name] = driver.get_function(module, name)
+    except Exception:
+        driver.unload_module(module)
+        raise
+    return module, funcs, buf
+
+
+def _tile_get_module(device_index: int) -> _TileModule:
+    with _TILE_BACKEND_LOCK:
+        rt = _tile_get_runtime()
+        drv = rt.driver
+
+        prev_dev = None
+        changed_dev = False
+        try:
+            prev_dev = int(torch.cuda.current_device())
+        except Exception:
+            prev_dev = int(device_index)
+        if prev_dev != int(device_index):
+            torch.cuda.set_device(int(device_index))
+            changed_dev = True
+        try:
+            _tile_ensure_context(drv, device_index)
+
+            cap_major, cap_minor = torch.cuda.get_device_capability(int(device_index))
+            sm_int = int(cap_major) * 10 + int(cap_minor)
+            if sm_int not in rt.nvrtc.supported_archs:
+                raise RuntimeError(
+                    f"当前 GPU 架构 sm_{sm_int} 不在 NVRTC 支持列表 "
+                    f"{rt.nvrtc.supported_archs} 中")
+
+            cuda_ver = str(torch.version.cuda)
+            drv_ver = drv.driver_version_str
+            if drv_ver == "unknown":
+                raise RuntimeError("无法获取 CUDA 驱动版本")
+            gpu_name = torch.cuda.get_device_name(int(device_index))
+            gpu_slug = _tile_gpu_slug(gpu_name)
+            sm_name = f"sm{sm_int}"
+            source_hash = _TILE_SOURCE_SHA256
+            key = (int(device_index), gpu_slug, sm_name, drv_ver, cuda_ver, source_hash)
+            cached = _TILE_MODULES.get(key)
+            if cached is not None:
+                return cached
+
+            cache_dir = _tile_cache_dir()
+            fname = f"{gpu_slug}_{sm_name}_drv{drv_ver}_cu{cuda_ver}_{source_hash}.cubin"
+            cache_path = os.path.join(cache_dir, fname)
+            loaded = None
+            if os.path.isfile(cache_path):
+                try:
+                    with open(cache_path, "rb") as fh:
+                        cubin = fh.read()
+                    if len(cubin) < 4 or not cubin.startswith(b"\x7fELF"):
+                        raise ValueError("不是有效的 CUBIN/ELF 文件")
+                    loaded = _tile_load_module_bytes(drv, cubin, _TILE_KERNEL_NAMES)
+                except Exception as exc:
+                    logger.warning(
+                        "NVRTC 磁盘缓存文件无效，将重新编译: %s (%s)", cache_path, exc)
+                    try:
+                        os.remove(cache_path)
+                    except OSError:
+                        pass
+                    loaded = None
+
+            if loaded is None:
+                logger.info("NVRTC 逐瓦片 kernel 首次编译（%s，约需数秒）...", sm_name)
+                cubin = rt.nvrtc.compile_cubin(_TILE_CUDA_SRC, sm_int)
+                tmp_path = None
+                try:
+                    os.makedirs(cache_dir, exist_ok=True)
+                    tmp_path = f"{cache_path}.tmp.{os.getpid()}"
+                    with open(tmp_path, "wb") as fh:
+                        fh.write(cubin)
+                        fh.flush()
+                        try:
+                            os.fsync(fh.fileno())
+                        except OSError:
+                            pass
+                    os.replace(tmp_path, cache_path)
+                    tmp_path = None
+                except Exception as exc:
+                    logger.warning(
+                        "写入 NVRTC 磁盘缓存失败，降级为仅进程内缓存: %s (%s)",
+                        cache_path, exc)
+                finally:
+                    if tmp_path:
+                        try:
+                            os.remove(tmp_path)
+                        except OSError:
+                            pass
+                loaded = _tile_load_module_bytes(drv, cubin, _TILE_KERNEL_NAMES)
+                logger.info("NVRTC 逐瓦片 kernel 已就绪（%s）", cache_path)
+
+            module, funcs, image_buf = loaded
+            mod = _TileModule(drv, module, funcs, image_buf, cache_path)
+            _TILE_MODULES[key] = mod
+            return mod
+        finally:
+            if changed_dev and prev_dev is not None:
+                try:
+                    torch.cuda.set_device(int(prev_dev))
+                except Exception:
+                    pass
+
+
+def _tile_forward_impl(ctx, mod: _TileModule, positions, cov3d, opacities,
+                       sh_coeffs, view_matrix, K, background,
+                       sh_degree: int, radius_max: int,
+                       H: int, W: int, dev_idx: int):
+    dev = positions.device
+    N = int(positions.shape[0])
+    S = int(sh_coeffs.shape[1])
+    tiles_x = (W + _TILE_SIZE - 1) // _TILE_SIZE
+    tiles_y = (H + _TILE_SIZE - 1) // _TILE_SIZE
+    num_tiles = tiles_x * tiles_y
+    view_cols = int(view_matrix.shape[1])
+    K_cols = int(K.shape[1])
+    bg_vals = background.contiguous()
+    stream = torch.cuda.current_stream(dev).cuda_stream
+
+    mu_u = torch.empty(N, dtype=torch.float32, device=dev)
+    mu_v = torch.empty(N, dtype=torch.float32, device=dev)
+    conic = torch.empty((N, 3), dtype=torch.float32, device=dev)
+    color = torch.empty((N, 3), dtype=torch.float32, device=dev)
+    bbox = torch.empty((N, 4), dtype=torch.int32, device=dev)
+    flags = torch.zeros(N, dtype=torch.int32, device=dev)
+    depth = torch.empty(N, dtype=torch.float32, device=dev)
+    tile_counts = torch.zeros(num_tiles, dtype=torch.int32, device=dev)
+    total_valid = torch.zeros(1, dtype=torch.int32, device=dev)
+
+    mod.launch(
+        "gs_tile_preprocess",
+        ((N + _TILE_BATCH - 1) // _TILE_BATCH, 1, 1),
+        (_TILE_BATCH, 1, 1),
+        [
+            positions, cov3d, sh_coeffs, view_matrix, K,
+            mu_u, mu_v, conic, color, bbox, flags, depth, tile_counts, total_valid,
+            N, S, sh_degree, H, W, tiles_x, tiles_y, radius_max,
+            view_cols, K_cols,
+        ],
+        stream,
+    )
+
+    counts_cum = torch.cumsum(tile_counts, dim=0, dtype=torch.int32)
+    offsets = counts_cum - tile_counts
+    meta = torch.stack([total_valid[0], counts_cum[-1]]).cpu().tolist()
+    total_valid_i = int(meta[0])
+    total_entries = int(meta[1])
+
+    ctx._tile_mode = 2
+    ctx.image_height = H
+    ctx.image_width = W
+    ctx.sh_degree = sh_degree
+    ctx.sh_count = S
+    ctx.view_cols = view_cols
+    ctx.K_cols = K_cols
+
+    if total_valid_i == 0:
+        ctx._tile_mode = 0
+        ctx.save_for_backward(
+            positions, cov3d, opacities, sh_coeffs, view_matrix, K, bg_vals)
+        out_color = torch.zeros((H, W, 3), dtype=torch.float32, device=dev)
+        out_alpha = torch.zeros((H, W), dtype=torch.float32, device=dev)
+        return out_color, out_alpha
+
+    if total_entries == 0:
+        ctx._tile_mode = 1
+        ctx.save_for_backward(
+            positions, cov3d, opacities, sh_coeffs, view_matrix, K, bg_vals)
+        out_color = bg_vals.view(1, 1, 3).expand(H, W, 3).contiguous()
+        out_alpha = torch.zeros((H, W), dtype=torch.float32, device=dev)
+        return out_color, out_alpha
+
+    cursor = torch.zeros(num_tiles, dtype=torch.int32, device=dev)
+    keys = torch.empty(total_entries, dtype=torch.int64, device=dev)
+    unsorted_idx = torch.empty(total_entries, dtype=torch.int32, device=dev)
+    mod.launch(
+        "gs_tile_fill",
+        ((N + _TILE_BATCH - 1) // _TILE_BATCH, 1, 1),
+        (_TILE_BATCH, 1, 1),
+        [bbox, flags, depth, offsets, cursor, unsorted_idx, keys, N, tiles_x],
+        stream,
+    )
+
+    order = torch.argsort(keys)
+    sorted_idx = unsorted_idx[order]
+
+    out_color = torch.empty((H, W, 3), dtype=torch.float32, device=dev)
+    out_alpha = torch.empty((H, W), dtype=torch.float32, device=dev)
+    out_logT = torch.empty((H, W), dtype=torch.float32, device=dev)
+    mod.launch(
+        "gs_tile_render_fwd",
+        (num_tiles, 1, 1),
+        (_TILE_BATCH, 1, 1),
+        [
+            mu_u, mu_v, conic, color, opacities, bbox, offsets, tile_counts,
+            sorted_idx, bg_vals,
+            out_color, out_alpha, out_logT,
+            H, W, tiles_x, tiles_y,
+        ],
+        stream,
+    )
+
+    ctx.save_for_backward(
+        positions, cov3d, opacities, sh_coeffs, view_matrix, K, bg_vals,
+        mu_u, mu_v, conic, color, bbox, offsets, tile_counts, sorted_idx,
+        out_alpha, out_logT,
+    )
+    return out_color, out_alpha
+
+
+class _TileRasterFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, positions, cov3d, opacities, sh_coeffs, view_matrix, K,
+                background, sh_degree, radius_max, width, height):
+        dev_idx = positions.device.index
+        if dev_idx is None:
+            dev_idx = int(torch.cuda.current_device())
+        dev_idx = int(dev_idx)
+        prev_dev = _tile_enter_device(dev_idx)
+        try:
+            mod = _tile_get_module(dev_idx)
+            return _tile_forward_impl(
+                ctx, mod, positions, cov3d, opacities, sh_coeffs, view_matrix, K,
+                background, int(sh_degree), int(radius_max),
+                int(height), int(width), dev_idx)
+        finally:
+            _tile_exit_device(prev_dev, dev_idx)
+
+    @staticmethod
+    def backward(ctx, grad_color, grad_alpha):
+        mode = getattr(ctx, "_tile_mode", 2)
+        saved = ctx.saved_tensors
+        if mode == 0 or mode == 1:
+            positions, cov3d, opacities, sh_coeffs, view_matrix, K, bg_vals = saved[:7]
+            if mode == 0:
+                d_bg = torch.zeros_like(bg_vals)
+            else:
+                if grad_color is not None:
+                    d_bg = grad_color.reshape(-1, 3).sum(dim=0)
+                else:
+                    d_bg = torch.zeros_like(bg_vals)
+            return (
+                torch.zeros_like(positions),
+                torch.zeros_like(cov3d),
+                torch.zeros_like(opacities),
+                torch.zeros_like(sh_coeffs),
+                torch.zeros_like(view_matrix),
+                torch.zeros_like(K),
+                d_bg,
+                None, None, None, None,
+            )
+
+        (positions, cov3d, opacities, sh_coeffs, view_matrix, K, bg_vals,
+         mu_u, mu_v, conic, color, bbox, offsets, tile_counts, sorted_idx,
+         out_alpha, out_logT) = saved
+
+        dev = positions.device
+        dev_idx = dev.index
+        if dev_idx is None:
+            dev_idx = int(torch.cuda.current_device())
+        dev_idx = int(dev_idx)
+        prev_dev = _tile_enter_device(dev_idx)
+        try:
+            mod = _tile_get_module(dev_idx)
+            if grad_color is not None and not grad_color.is_contiguous():
+                grad_color = grad_color.contiguous()
+            if grad_alpha is not None and not grad_alpha.is_contiguous():
+                grad_alpha = grad_alpha.contiguous()
+
+            H = int(ctx.image_height)
+            W = int(ctx.image_width)
+            tiles_x = (W + _TILE_SIZE - 1) // _TILE_SIZE
+            tiles_y = (H + _TILE_SIZE - 1) // _TILE_SIZE
+            num_tiles = tiles_x * tiles_y
+            N = int(positions.shape[0])
+            S = int(ctx.sh_count)
+            sh_degree = int(ctx.sh_degree)
+            view_cols = int(ctx.view_cols)
+            K_cols = int(ctx.K_cols)
+            stream = torch.cuda.current_stream(dev).cuda_stream
+
+            g_proj = torch.zeros((N, 9), dtype=torch.float32, device=dev)
+            g_bg = torch.zeros((3,), dtype=torch.float32, device=dev)
+            mod.launch(
+                "gs_tile_render_bwd",
+                (num_tiles, 1, 1),
+                (_TILE_BATCH, 1, 1),
+                [
+                    mu_u, mu_v, conic, color, opacities, bbox, offsets, tile_counts,
+                    sorted_idx, bg_vals, out_alpha, out_logT,
+                    grad_color, grad_alpha, g_proj, g_bg,
+                    H, W, tiles_x, tiles_y,
+                ],
+                stream,
+            )
+
+            d_positions = torch.zeros_like(positions)
+            d_cov3d = torch.zeros_like(cov3d)
+            d_opacities = torch.zeros_like(opacities)
+            d_sh = torch.zeros_like(sh_coeffs)
+            d_view = torch.zeros_like(view_matrix)
+            d_K = torch.zeros_like(K)
+            mod.launch(
+                "gs_tile_preprocess_bwd",
+                ((N + _TILE_BATCH - 1) // _TILE_BATCH, 1, 1),
+                (_TILE_BATCH, 1, 1),
+                [
+                    positions, cov3d, sh_coeffs, view_matrix, K, g_proj,
+                    d_positions, d_cov3d, d_sh, d_opacities, d_view, d_K,
+                    N, S, sh_degree, view_cols, K_cols,
+                ],
+                stream,
+            )
+            return (
+                d_positions, d_cov3d, d_opacities, d_sh, d_view, d_K, g_bg,
+                None, None, None, None,
+            )
+        finally:
+            _tile_exit_device(prev_dev, dev_idx)
+
+
 # ---------- 可微光栅化器 ----------
 class DifferentiableRasterizer(nn.Module):
-    """分块 splatting：一次遍历所有高斯，每块只覆盖其包围盒内的像素。"""
+    """默认 NVRTC 逐瓦片 splatting（16×16 瓦片），异常时回退纯 PyTorch 逐像素实现。"""
 
     def __init__(self, image_width: int, image_height: int,
-                 raster_chunk: int, radius_max: int):
+                 raster_chunk: int, radius_max: int,
+                 backend: Optional[str] = None):
         super().__init__()
         self.image_width = image_width
         self.image_height = image_height
@@ -482,6 +2364,14 @@ class DifferentiableRasterizer(nn.Module):
         self.radius_max = int(radius_max)
         self.max_span = 2 * self.radius_max + 1
         self._arange_cache: Optional[tuple] = None
+        raw_backend = backend if backend is not None else os.environ.get(
+            "GAUSSIAN_RASTER_BACKEND", "auto")
+        mode = str(raw_backend).strip().lower()
+        if mode not in ("auto", "nvrtc", "pytorch"):
+            logger.warning("未知光栅化后端 %r，改用 auto。", raw_backend)
+            mode = "auto"
+        self.backend = mode
+        self._nvrtc_disabled = False
 
     @classmethod
     def from_config(cls, image_width: int, image_height: int,
@@ -505,8 +2395,81 @@ class DifferentiableRasterizer(nn.Module):
         alpha = link.view(1, 1).expand(H, W)
         return zero, alpha
 
+    def _nvrtc_backend_applicable(self, positions, cov3d, opacities, sh_coeffs,
+                                  view_matrix, K, background, sh_degree) -> bool:
+        if self.backend == "pytorch" or self._nvrtc_disabled:
+            return False
+        if not isinstance(sh_degree, int) or sh_degree < 0 or sh_degree > 3:
+            return False
+        if positions.ndim != 2 or positions.shape[1] != 3:
+            return False
+        N = int(positions.shape[0])
+        if N <= 0 or self.image_width <= 0 or self.image_height <= 0:
+            return False
+        if not positions.is_cuda:
+            return False
+        dev = positions.device
+        for t in (positions, cov3d, opacities, sh_coeffs, view_matrix, K):
+            if not isinstance(t, torch.Tensor) or t.device != dev:
+                return False
+            if t.dtype != torch.float32 or not t.is_contiguous():
+                return False
+        if not isinstance(background, torch.Tensor) or background.device != dev:
+            return False
+        if background.dtype != torch.float32 or background.shape != (3,):
+            return False
+        if cov3d.shape != (N, 3, 3) or opacities.shape != (N,):
+            return False
+        if sh_coeffs.ndim != 3 or sh_coeffs.shape[0] != N or sh_coeffs.shape[2] != 3:
+            return False
+        basis_count = (sh_degree + 1) ** 2
+        if sh_coeffs.shape[1] < basis_count:
+            return False
+        if view_matrix.ndim != 2 or view_matrix.shape[0] < 3 or view_matrix.shape[1] < 4:
+            return False
+        if K.ndim != 2 or K.shape[0] < 2 or K.shape[1] < 3:
+            return False
+        return True
+
+    def _clamp_pytorch_radius(self) -> None:
+        if self.radius_max > _PYTORCH_FALLBACK_RADIUS_MAX:
+            self.radius_max = _PYTORCH_FALLBACK_RADIUS_MAX
+            self.max_span = 2 * self.radius_max + 1
+            self._arange_cache = None
+
     def forward(self, positions, cov3d, opacities, sh_coeffs, view_matrix, K,
                 background, sh_degree=3):
+        if self._nvrtc_backend_applicable(
+                positions, cov3d, opacities, sh_coeffs, view_matrix, K,
+                background, sh_degree):
+            try:
+                return _TileRasterFn.apply(
+                    positions, cov3d, opacities, sh_coeffs, view_matrix, K,
+                    background, int(sh_degree), self.radius_max,
+                    self.image_width, self.image_height)
+            except torch.cuda.OutOfMemoryError:
+                raise
+            except Exception as exc:
+                self._nvrtc_disabled = True
+                self._clamp_pytorch_radius()
+                logger.warning(
+                    "NVRTC 逐瓦片后端不可用或执行失败，已禁用并回退纯 PyTorch 光栅化器"
+                    "（radius_max 降为 %d）: %s",
+                    self.radius_max, exc)
+        elif self.radius_max > 5 and self.image_width > 0 and self.image_height > 0:
+            # 强制/退化走 PyTorch（含 CPU / 非适用输入 / 输入不连续等）时钳到保守半径
+            try:
+                has_gauss = len(positions) > 0
+            except Exception:
+                has_gauss = True
+            if has_gauss:
+                self._clamp_pytorch_radius()
+        return self._forward_pytorch(
+            positions, cov3d, opacities, sh_coeffs, view_matrix, K, background,
+            sh_degree=sh_degree)
+
+    def _forward_pytorch(self, positions, cov3d, opacities, sh_coeffs, view_matrix, K,
+                         background, sh_degree=3):
         N = positions.shape[0]
         H, W = self.image_height, self.image_width
         max_span = self.max_span
@@ -602,7 +2565,7 @@ class DifferentiableRasterizer(nn.Module):
 
         n_chunks = (batch_n + chunk - 1) // chunk
 
-        # GPU 上 amax 后一次 D2H，替代多次分散的 .cpu().numpy()
+        # 先在 GPU 上按 chunk 求最大 span，再一次性 D2H 取回
         pad_len = n_chunks * chunk - batch_n
         with torch.no_grad():
             sizes_h = (y_max_b - y_min_b).clamp(max=max_span)
@@ -767,9 +2730,8 @@ class Trainer:
         self.image_height = image_height
         self.image_width = image_width
 
-        logger.info("使用 PyTorch 光栅化器（SH 最高 3 阶）。")
-
-        cfg = render_config if render_config is not None else auto_tune_config(device=device)
+        cfg = render_config if render_config is not None else auto_tune_config(
+            device=device, image_width=image_width, image_height=image_height)
         if max_gaussians is not None and max_gaussians != cfg.max_gaussians:
             cfg = replace(cfg, max_gaussians=int(max_gaussians))
         self.render_config = cfg
@@ -825,12 +2787,29 @@ class Trainer:
         else:
             self.rasterizer = rasterizer
 
+        if isinstance(self.rasterizer, DifferentiableRasterizer):
+            use_nvrtc = (
+                self.rasterizer.backend != "pytorch"
+                and torch.cuda.is_available()
+                and str(device).startswith("cuda")
+                and self.render_config.source == "cuda-nvrtc"
+            )
+            if use_nvrtc:
+                logger.info(
+                    "使用 NVRTC 逐瓦片光栅化器（主路径，自动回退纯 PyTorch 逐像素；SH 最高 3 阶）。")
+            else:
+                logger.info("使用 PyTorch 逐像素光栅化器（SH 最高 3 阶）。")
+        else:
+            logger.info("使用自定义光栅化器（SH 最高 3 阶）。")
+
         self._update_tanfov()
         if self.gaussians.num_gaussians < 2000:
             densify_initial_gaussians(self.gaussians, expansion_factor=8, noise_scale=0.02)
             logger.info("[INIT] 已稠密化到 %d 个高斯", self.gaussians.num_gaussians)
         self._setup_optimizers()
         self._pre_train_cache_cleared = False
+        self._nvrtc_cap_downgraded = False
+        self._oom_reduced_max_gaussians = None
 
     def _setup_optimizers(self):
         self.optimizers = {}
@@ -1026,10 +3005,37 @@ class Trainer:
 
         self.current_step += 1
         self._update_lr()
+        loss_val = float(loss.item())
+
+        # 释放本步大张量，避免稠密化瞬时峰值叠加 cov3d/渲染图/目标图
+        del cov3d, rendered, target, l1_loss, ssim_loss, loss
+        del opacities, means3D, sh_coeffs, params_to_clip
+
+        # NVRTC 运行期意外回退：同步把高斯上限降到 PyTorch 回退档位，避免慢路径大上限
+        if (isinstance(self.rasterizer, DifferentiableRasterizer)
+                and getattr(self.rasterizer, "_nvrtc_disabled", False)
+                and not self._nvrtc_cap_downgraded):
+            self._nvrtc_cap_downgraded = True
+            if self.render_config.source == "cuda-nvrtc":
+                legacy = _tune_for_gpu(max(float(self.render_config.hardware_gb), 0.0))
+                old_cap = int(self.adaptive_density.max_gaussians)
+                fb_cap = min(old_cap, int(legacy.max_gaussians))
+                if fb_cap < old_cap:
+                    self.adaptive_density.max_gaussians = fb_cap
+                    self.render_config = replace(self.render_config, max_gaussians=fb_cap)
+                    logger.warning(
+                        "[NVRTC 回退] 高斯上限 %d → %d（PyTorch 回退档位）",
+                        old_cap, fb_cap,
+                    )
+                    if self.gaussians.num_gaussians > fb_cap:
+                        n_pr = self.adaptive_density.prune(enforce_cap=True)
+                        self.adaptive_density._cadence = 0
+                        logger.warning("[NVRTC 回退] 已裁剪 %d 个高斯，剩余 %d 个",
+                                       n_pr, self.gaussians.num_gaussians)
 
         if self.adaptive_density is not None:
             self.adaptive_density.step()
-        return loss.item()
+        return loss_val
 
     def train_epoch(self, frames_iter, camera_poses: List[Optional[np.ndarray]],
                     stop_event: Optional[threading.Event] = None,
@@ -1134,6 +3140,7 @@ class Trainer:
             "min_opacity": self.adaptive_density.min_opacity,
             "densify_every": self.adaptive_density.densify_every,
             "prune_every": self.adaptive_density.prune_every,
+            "oom_max_gaussians": getattr(self, "_oom_reduced_max_gaussians", None),
             "render_config": {
                 "raster_chunk": self.render_config.raster_chunk,
                 "radius_max": self.render_config.radius_max,
@@ -1163,15 +3170,71 @@ class Trainer:
             torch.cuda.empty_cache()
 
     def load_training_state(self, path: str, device: str = "cpu") -> None:
-        """从检查点恢复所有训练状态（先释放旧参数再加载）。"""
+        """从检查点恢复训练状态；超上限高斯先在 CPU 上裁剪，避免大检查点在小显存上 OOM。"""
         device = torch.device(device)
 
-        self._release_training_state()
         state = torch.load(path, map_location="cpu", weights_only=False)
+        saved_oom = state.get("oom_max_gaussians")
+        if (saved_oom is not None and self.adaptive_density is not None
+                and self.render_config.source == "cuda-nvrtc"):
+            try:
+                oom_cap = int(saved_oom)
+            except (TypeError, ValueError):
+                oom_cap = 0
+            cur_cap = int(self.adaptive_density.max_gaussians)
+            if oom_cap > 0:
+                self._oom_reduced_max_gaussians = oom_cap
+                if oom_cap < cur_cap:
+                    self.adaptive_density.max_gaussians = oom_cap
+                    self.render_config = replace(self.render_config, max_gaussians=oom_cap)
+                    logger.warning("[load] 沿用检查点 OOM 下调上限：%d → %d", cur_cap, oom_cap)
+        self._release_training_state()
 
         g = self.gaussians
 
         gp = state.pop("gaussian_params")
+        ad_state_pre = state.get("adaptive_density")
+        cap = int(self.adaptive_density.max_gaussians) if self.adaptive_density is not None else 0
+        n_loaded = int(gp["positions"].shape[0])
+        if cap > 0 and n_loaded > cap:
+            cap = max(1, cap)
+            remove = n_loaded - cap
+            oa = ad_state_pre.get("opacity_accum") if isinstance(ad_state_pre, dict) else None
+            sc = (max(1, int(ad_state_pre.get("step_count", 1)))
+                  if isinstance(ad_state_pre, dict) else 1)
+            if isinstance(oa, torch.Tensor) and oa.ndim > 0 and oa.shape[0] == n_loaded:
+                avg_op = oa.float() / sc
+            else:
+                avg_op = torch.sigmoid(gp["opacities_raw"].float())
+            _, remove_idx = torch.topk(avg_op, k=remove, largest=False)
+            keep = torch.ones(n_loaded, dtype=torch.bool)
+            keep[remove_idx] = False
+            for attr in ("positions", "log_scales", "opacities_raw", "rotations", "sh_coeffs"):
+                if attr in gp:
+                    gp[attr] = gp[attr][keep]
+            opt_states_pre = state.get("optimizer_states", {})
+            if isinstance(opt_states_pre, dict):
+                for opt_sd in opt_states_pre.values():
+                    if not isinstance(opt_sd, dict):
+                        continue
+                    for st in opt_sd.get("state", {}).values():
+                        if not isinstance(st, dict):
+                            continue
+                        ea = st.get("exp_avg")
+                        if isinstance(ea, torch.Tensor) and ea.ndim > 0 and ea.shape[0] == n_loaded:
+                            st["exp_avg"] = ea[keep]
+                            eas = st.get("exp_avg_sq")
+                            if (isinstance(eas, torch.Tensor) and eas.ndim > 0
+                                    and eas.shape[0] == n_loaded):
+                                st["exp_avg_sq"] = eas[keep]
+            if isinstance(ad_state_pre, dict):
+                ad_state_pre["opacity_accum"] = None
+                ad_state_pre["grad_accum"] = None
+                ad_state_pre["step_count"] = 0
+                ad_state_pre["cadence"] = 0
+            n_keep = int(keep.sum().item())
+            logger.info("[load] 加载前按当前上限 %d 裁剪 %d 个高斯（%d → %d）",
+                        cap, n_loaded - n_keep, n_loaded, n_keep)
         for attr in ("positions", "log_scales", "opacities_raw", "rotations", "sh_coeffs"):
             t_cpu = gp.pop(attr)
             setattr(g, attr, t_cpu.to(device).requires_grad_(True))
@@ -1224,7 +3287,7 @@ class Trainer:
         ga = ad_state["grad_accum"]
         ad._opacity_accum = oa.to(device) if oa is not None else None
         ad._grad_accum = ga.to(device) if ga is not None else None
-        ad.max_gaussians = ad_state["max_gaussians"]
+        saved_ad_max = ad_state.get("max_gaussians")
         ad.grad_thresh_base = state["grad_thresh_base"]
         ad.scale_thresh = state["scale_thresh"]  # setter 自动重算 log_scale_thresh
         ad.min_opacity = state["min_opacity"]
@@ -1233,24 +3296,15 @@ class Trainer:
         del ad_state
 
         rcfg = state.pop("render_config", None)
-        if rcfg is not None and isinstance(self.rasterizer, DifferentiableRasterizer):
-            new_cfg = RenderConfig(
-                raster_chunk=int(rcfg["raster_chunk"]),
-                radius_max=int(rcfg["radius_max"]),
-                max_gaussians=int(rcfg["max_gaussians"]),
-                source=rcfg.get("source", "?"),
-                hardware_gb=float(rcfg.get("hardware_gb", 0.0)),
-            )
-            self.render_config = new_cfg
-            self.rasterizer.raster_chunk = new_cfg.raster_chunk
-            self.rasterizer.radius_max = new_cfg.radius_max
-            self.rasterizer.max_span = new_cfg.max_span
-            self.rasterizer._arange_cache = None
+        if rcfg is not None:
+            # 渲染配置由当前设备/分辨率/手动参数决定，不用检查点里的旧值覆盖
             logger.info(
-                "[load] 恢复渲染配置：raster_chunk=%d radius_max=%d max_span=%d "
-                "max_gaussians=%d (来源=%s, %.1fGB)",
-                new_cfg.raster_chunk, new_cfg.radius_max, new_cfg.max_span,
-                new_cfg.max_gaussians, new_cfg.source, new_cfg.hardware_gb,
+                "[load] 保留当前渲染配置：raster_chunk=%d radius_max=%d max_span=%d "
+                "max_gaussians=%d（忽略检查点旧配置 radius_max=%s max_gaussians=%s/%s）",
+                self.render_config.raster_chunk, self.render_config.radius_max,
+                self.render_config.max_span, self.render_config.max_gaussians,
+                rcfg.get("radius_max", "?"), rcfg.get("max_gaussians", "?"),
+                saved_ad_max if saved_ad_max is not None else "?",
             )
 
         del state
@@ -1258,17 +3312,24 @@ class Trainer:
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
+        if (self.adaptive_density is not None
+                and self.gaussians.num_gaussians > self.adaptive_density.max_gaussians):
+            n_before = self.gaussians.num_gaussians
+            n_pruned = self.adaptive_density.prune(enforce_cap=True)
+            self.adaptive_density._cadence = 0
+            logger.info(
+                "[load] 当前高斯数 %d 超过上限 %d，已硬裁剪 %d 个，剩余 %d 个",
+                n_before, self.adaptive_density.max_gaussians, n_pruned,
+                self.gaussians.num_gaussians,
+            )
+
         self._update_tanfov()
         self._pre_train_cache_cleared = False
 
 
 # ---------- 密度自适应控制器 ----------
 class AdaptiveDensityController:
-    """梯度驱动的密度自适应。
-
-    每 densify_every 步按梯度分位数分裂/复制高斯；每 prune_every 步移除
-    低透明度高斯，同时保护高梯度高斯。
-    """
+    """梯度驱动的密度自适应：按 densify_every / prune_every 节奏分裂或复制、修剪高斯；常规修剪保护高梯度，target_remove/enforce_cap 硬裁剪不保护。"""
 
     def __init__(self, trainer: Trainer, densify_every: int = DENSIFY_EVERY,
                  prune_every: int = PRUNE_EVERY, max_gaussians: int = 300_000,
@@ -1364,7 +3425,7 @@ class AdaptiveDensityController:
         nz_grad = avg_grad[avg_grad > 0]
         if nz_grad.numel() == 0:
             return stats
-        # 优先 60 分位，退化时提升到 95 分位
+        # 60% 分位为 0 时改用 95% 分位
         grad_thresh = torch.quantile(nz_grad, 0.6)
         if grad_thresh <= 0:
             grad_thresh = torch.quantile(nz_grad, 0.95)
@@ -1408,7 +3469,7 @@ class AdaptiveDensityController:
             opa_parts: List[torch.Tensor] = []
             rot_parts: List[torch.Tensor] = []
             sh_parts: List[torch.Tensor] = []
-            # 两个子代：分别沿正负方向偏移并缩小尺度
+            # 两个子代：位置抖动幅度 +1.0× / -0.5×，log 尺度分别加 log(0.8) / log(0.6)
             for scale_factor in [0.8, 0.6]:
                 jitter = torch.randn(n_split, 3, device=device, dtype=dtype) * 0.001
                 pos_parts.append(base_pos + jitter * (1.0 if scale_factor == 0.8 else -0.5))
@@ -1457,12 +3518,12 @@ class AdaptiveDensityController:
             avg_opacity = g.opacities
 
         if enforce_cap:
-            if n <= self.max_gaussians:
+            cap = max(1, int(self.max_gaussians))
+            if n <= cap:
                 return 0
-            target_remove = n - self.max_gaussians
+            target_remove = n - cap
 
         if target_remove is not None and target_remove < n:
-            # 按透明度取最低的 target_remove 个
             vals, indices = torch.topk(avg_opacity, k=target_remove, largest=False)
             prune_mask = torch.zeros(n, dtype=torch.bool, device=g.positions.device)
             prune_mask[indices] = True

@@ -1,4 +1,4 @@
-"""视频转 3D 高斯泼溅 CLI 端。"""
+"""视频 / 图片集转 3D 高斯泼溅 CLI 端。"""
 
 import argparse
 import json
@@ -16,8 +16,19 @@ import torch
 
 import cv2
 
-from frames import extract_frames
-from poses import estimate_poses, CameraPose, FrameStatus   # [A1]
+from frames import (
+    extract_frames,
+    prepare_image_frames,
+    list_image_files,
+    read_image_bgr,
+    build_frame_meta,
+    compare_frame_meta,
+    build_sfm_meta,
+    compare_sfm_meta,
+    DEFAULT_VIDEO_SCALE,
+    DEFAULT_IMAGE_SCALE,
+)
+from poses import estimate_poses, CameraPose, FrameStatus
 from point_cloud import initialize_gaussians, sample_point_colors
 from gaussian import (
     Gaussian3D, Trainer, LazyFrames, LossDivergenceError,
@@ -48,43 +59,60 @@ def set_affinity_to_all_cores() -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Video-to-3D Gaussian Splatting Pipeline (simplified)",
+        description="Video / Image-Set to 3D Gaussian Splatting Pipeline (simplified)",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
 
     # 输入 / 输出
-    parser.add_argument("--video", type=str, required=True, help="输入视频文件路径")
+    input_group = parser.add_mutually_exclusive_group(required=True)
+    input_group.add_argument(
+        "--video", type=str, default=None,
+        help="输入视频文件路径（与 --images 二选一）",
+    )
+    input_group.add_argument(
+        "--images", type=str, default=None, metavar="DIR",
+        help="输入图片集文件夹路径（与 --video 二选一；仅扫描顶层目录，"
+             "按文件名自然排序读取 jpg/jpeg/png/bmp/tif/tiff/webp）",
+    )
     parser.add_argument("--output", type=str, default="output.ply", help="输出 PLY 文件路径")
     parser.add_argument("--workdir", type=str, default="./workdir", help="中间文件工作目录")
 
-    # 帧提取
+    # 帧提取（图片集模式下仅 --scale / --max-frames 生效）
     parser.add_argument(
         "--sampling-mode", type=str,
         choices=["uniform", "smart", "two-stage"], default="uniform",
-        help="帧采样策略：uniform / smart（光流）/ two-stage（视差+光流+纹理）",
+        help="帧采样策略（仅视频输入生效）：uniform / smart（光流）/ two-stage（视差+光流+纹理）",
     )
-    parser.add_argument("--fps", type=float, default=15.0, help="目标帧率（均匀采样模式）")
-    parser.add_argument("--scale", type=float, default=0.5, help="缩放系数 (0<scale<=1)")
-    parser.add_argument("--min-frames", type=int, default=30, help="最少提取帧数")
-    parser.add_argument("--max-frames", type=int, default=200, help="最多提取帧数")
+    parser.add_argument("--fps", type=float, default=15.0, help="目标帧率（仅视频输入生效）")
+    parser.add_argument(
+        "--scale", type=float, default=None,
+        help=f"画面缩放系数 (0<scale<=1)；默认视频 {DEFAULT_VIDEO_SCALE}，"
+             f"图片集 {DEFAULT_IMAGE_SCALE:g}（保持原分辨率）",
+    )
+    parser.add_argument("--min-frames", type=int, default=30, help="最少提取帧数（仅视频输入生效）")
+    parser.add_argument(
+        "--max-frames", type=int, default=200,
+        help="最多帧数（图片集：图片数超过该值时按顺序均匀抽取）",
+    )
 
     # 位姿估计
     parser.add_argument(
         "--pose-estimator", type=str,
         choices=["opencv", "colmap"], default="opencv",
-        help="相机位姿估计后端（opencv=ORB+EM，colmap=外部 COLMAP）",
+        help="相机位姿估计后端（opencv=内置自研增量式 SfM（ORB/SIFT，另含实验性 RootSIFT），colmap=外部 COLMAP）",
     )
     parser.add_argument(
         "--feature-type", type=str,
-        choices=["orb", "sift"], default="orb",
-        help="OpenCV 位姿估计的特征描述子（orb=快速二进制，sift=鲁棒浮点，较慢）",
+        choices=["orb", "sift", "rootsift"], default="orb",
+        help="内置自研 SfM 的特征描述子（orb=快速二进制，sift=鲁棒浮点，"
+             "rootsift=RootSIFT 归一化 SIFT，实验性选项，暂不推荐使用）",
     )
     parser.add_argument(
         "--use-focal-guess", action="store_true",
         help="以 1.0×图像长边作为初始像素焦距（约 53° 长边方向 FOV）传给位姿估计器；"
             "仅在 --pose-estimator opencv 时生效",
     )
-    # [B1] 回环 / PGO 开关
+    # 回环 / PGO 与新 SfM 参数
     parser.add_argument(
         "--no-loop", action="store_true",
         help="关闭回环检测（短序列 / 纯前向拍摄可关，加速且减少误回环风险）",
@@ -92,6 +120,42 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-pgo", action="store_true",
         help="关闭位姿图优化（无回环时收益有限）",
+    )
+    parser.add_argument(
+        "--global-matching", action="store_true",
+        help="启用全局匹配扩展（需要回环检测开启；仅自研 SfM 生效）",
+    )
+    parser.add_argument(
+        "--no-self-calibrate", action="store_true",
+        help="关闭无标定输入时的径向畸变 k1 自标定（默认开启；关闭可避免第二遍重建）",
+    )
+    parser.add_argument(
+        "--self-calib-iter", action="store_true",
+        help="自标定第二遍后再估计残余 k1，必要时跑第三遍（默认关闭，耗时增加）",
+    )
+    parser.add_argument(
+        "--rot-edge-weight", type=float, default=None,
+        help="两视图旋转一致性边权重（默认 100；0 关闭；仅自研 SfM 生效）",
+    )
+    parser.add_argument(
+        "--pose-outlier-deg", type=float, default=None,
+        help="位姿离群检测角度阈值（默认 12°；0 关闭；仅自研 SfM 生效）",
+    )
+    parser.add_argument(
+        "--ba-threads", type=int, default=1,
+        help="BA（pyceres）线程数（默认 1；仅自研 SfM 生效）",
+    )
+    parser.add_argument(
+        "--feat-workers", type=int, default=None,
+        help="特征提取并行进程数（默认自动；仅自研 SfM 生效）",
+    )
+    parser.add_argument(
+        "--no-accel", action="store_true",
+        help="关闭 SfM 的 Cython 加速内核（回退纯 Python，结果一致但较慢）",
+    )
+    parser.add_argument(
+        "--pnp-probe", action="store_true",
+        help="开启 PnP 失败帧只读诊断探针（不改变重建产物）",
     )
 
     # 训练
@@ -102,9 +166,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--max-gaussians", type=int, default=None,
-        help="高斯数量上限；不指定则按训练设备自动选择（可用 --show-config 查看）",
+        help="高斯数量上限；不指定则按可用显存与帧分辨率自动计算（可用 --show-config 查看，查看时仍需提供 --video/--images 占位参数）",
     )
-    parser.add_argument("--eval-every", type=int, default=500, help="每 N 轮打印一次损失")
+    parser.add_argument("--eval-every", type=int, default=500, help="每 N 轮打印一次损失（首轮/续训首轮也会打印）")
 
     # 高级特性
     parser.add_argument(
@@ -114,7 +178,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sh-warmup-steps", type=int, default=200,
                         help="球谐阶数渐进提升的步数")
     parser.add_argument("--ssim-warmup-steps", type=int, default=500,
-                        help="SSIM 权重线性提升的步数（0→0.2）")
+                        help="SSIM 权重线性提升的步数（从 0 升到 --ssim-weight-max，默认 0.2）")
     parser.add_argument("--ssim-weight-max", type=float, default=0.2,
                         help="预热后 SSIM 权重上限")
     parser.add_argument("--random-background", action="store_true",
@@ -122,15 +186,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--train-focal", action="store_true",
                         help="训练时学习焦距（自标定）")
     parser.add_argument("--amp", action="store_true",
-                        help="混合精度训练（fp16，仅 CUDA + Tensor Core 有收益，光栅化器保持 fp32）")
+                        help="混合精度训练（仅 CUDA 设备生效；fp16，带 Tensor Core 的 NVIDIA 显卡有收益，光栅化器保持 fp32）")
 
     # 断点续训
     parser.add_argument("--resume-dir", type=str, default=None,
-                        help="从上次运行的 workdir 续训（需包含 training_state.pt）")
+                        help="使用指定 workdir 续训；仍需提供 --video/--images；存在 training_state.pt 时恢复训练进度，否则从头训练")
 
     # 信息输出
     parser.add_argument("--show-config", action="store_true",
-                        help="按 --device 打印硬件自适应渲染配置后退出")
+                        help="按 --device 与输入分辨率打印硬件自适应渲染配置后退出（输入路径不存在时按 1920x1080 参考估算；仍需同时提供 --video 或 --images 占位参数）")
 
     return parser
 
@@ -161,16 +225,101 @@ def resolve_device(device_arg: str) -> str:
     return device_arg
 
 
-def print_render_config(device: str) -> None:
-    cfg = auto_tune_config(device=device)
+def _scaled_frame_dims(w: int, h: int, scale: float):
+    """按 frames._compute_resized_size 的规则计算偶数的缩放后尺寸。"""
+    try:
+        sc = float(scale)
+    except (TypeError, ValueError):
+        sc = 0.0
+    if not (0.0 < sc <= 1.0):
+        return None, None
+    ww = int(w * sc)
+    hh = int(h * sc)
+    if ww % 2 != 0:
+        ww += 1
+    if hh % 2 != 0:
+        hh += 1
+    return max(ww, 2), max(hh, 2)
+
+
+def probe_input_dims_for_show_config(args) -> tuple:
+    """探测 --video / --images 应用 --scale 后的帧尺寸；失败返回 (None, None)。"""
+    if args.images:
+        try:
+            if not os.path.isdir(args.images):
+                return None, None
+            files = list_image_files(args.images)
+            if not files:
+                return None, None
+            img = None
+            for fp in files:
+                img = read_image_bgr(fp)
+                if img is not None:
+                    break
+            if img is None:
+                return None, None
+            h, w = img.shape[:2]
+        except Exception:
+            return None, None
+        scale = args.scale if args.scale is not None else DEFAULT_IMAGE_SCALE
+        return _scaled_frame_dims(w, h, scale)
+    if args.video:
+        cap = None
+        try:
+            if not os.path.isfile(args.video):
+                return None, None
+            cap = cv2.VideoCapture(args.video)
+            if not cap.isOpened():
+                return None, None
+            w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+            h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+            if w <= 0 or h <= 0:
+                return None, None
+        except Exception:
+            return None, None
+        finally:
+            if cap is not None:
+                cap.release()
+        scale = args.scale if args.scale is not None else DEFAULT_VIDEO_SCALE
+        return _scaled_frame_dims(w, h, scale)
+    return None, None
+
+
+def print_render_config(device: str, image_width=None, image_height=None,
+                        max_gaussians=None) -> None:
+    cfg = auto_tune_config(device=device, image_width=image_width, image_height=image_height)
+    auto_max = cfg.max_gaussians
+    override = int(max_gaussians) if max_gaussians is not None else None
+    if override is not None and override != auto_max:
+        cfg = replace(cfg, max_gaussians=override)
+    if cfg.source == "cuda-nvrtc":
+        if image_width and image_height:
+            res_label = f"{int(image_width)}x{int(image_height)}（实际）"
+        else:
+            res_label = "1920x1080（参考：未探测到输入，训练时按实际帧尺寸重算）"
+    else:
+        res_label = "不适用（回退 / CPU 档位与帧分辨率无关）"
+    if cfg.source == "cuda-nvrtc":
+        backend_label = "NVRTC 逐瓦片"
+    elif str(device).startswith("cuda"):
+        backend_label = "PyTorch 逐像素（回退）"
+    else:
+        backend_label = "PyTorch 逐像素（CPU）"
     print("硬件自适应渲染配置：")
     print(f"  设备:          {device}")
+    print(f"  光栅化后端:    {backend_label}")
     print(f"  分档来源:      {cfg.source}")
     print(f"  硬件容量:      {cfg.hardware_gb:.1f} GB")
+    print(f"  帧分辨率:      {res_label}")
     print(f"  raster_chunk:  {cfg.raster_chunk}")
     print(f"  radius_max:    {cfg.radius_max}")
     print(f"  max_span:      {cfg.max_span}")
-    print(f"  max_gaussians: {cfg.max_gaussians}")
+    max_label = f"{cfg.max_gaussians}"
+    if override is not None and override != auto_max:
+        max_label += f"（手动覆盖，自动值 {auto_max}）"
+    print(f"  max_gaussians: {max_label}")
+    if cfg.source == "cuda-nvrtc":
+        print("  （NVRTC 档位已按帧分辨率扣除固定显存开销，并同时受稠密化瞬时峰值约束）")
 
 
 def _estimate_frame_mb(paths) -> float:
@@ -184,7 +333,6 @@ def _estimate_frame_mb(paths) -> float:
         return 6.0
 
 
-# [B3] 稀疏点云导出（xyz + rgb），供外部工具检查位姿
 def _write_xyzrgb_ply(path, xyz: np.ndarray, rgb: np.ndarray) -> None:
     """写二进制 PLY（x y z + red green blue）。xyz 期望 (N,3)，rgb 期望 (N,3) uint8。"""
     xyz = np.asarray(xyz, dtype=np.float32)
@@ -225,9 +373,8 @@ def _write_xyzrgb_ply(path, xyz: np.ndarray, rgb: np.ndarray) -> None:
         f.write(arr.tobytes())
 
 
-# [A1] 依据 frame_status 过滤 LOST / INVALID 帧，构造训练用位姿列表
 def _build_train_poses(poses, sfm_result, n_frames):
-    """返回与 n_frames 对齐的位姿列表；LOST/INVALID 或 None 填 None。"""
+    """返回与 n_frames 对齐的位姿列表；LOST/INVALID 或 None 填 None，有效位姿转为 float32 RT。"""
     train_poses = []
     if sfm_result is not None and sfm_result.frame_status is not None:
         statuses = sfm_result.frame_status
@@ -252,6 +399,31 @@ def _build_train_poses(poses, sfm_result, n_frames):
 def run_pipeline(args: argparse.Namespace) -> None:
     overall_start = time.time()
 
+    images_arg = getattr(args, "images", None)
+    video_arg = getattr(args, "video", None)
+    if images_arg and video_arg:
+        logger.error("--video 与 --images 不能同时指定。")
+        sys.exit(1)
+    if images_arg:
+        input_mode = "images"
+    elif video_arg:
+        input_mode = "video"
+    else:
+        logger.error("必须指定 --video 或 --images。")
+        sys.exit(1)
+
+    # --scale 默认值随输入类型变化：视频 0.5，图片集 1.0
+    if args.scale is None:
+        args.scale = (
+            DEFAULT_IMAGE_SCALE if input_mode == "images" else DEFAULT_VIDEO_SCALE
+        )
+    if not (0.0 < float(args.scale) <= 1.0):
+        logger.error("scale 必须在 (0, 1] 范围内: %s", args.scale)
+        sys.exit(1)
+    if args.max_gaussians is not None and int(args.max_gaussians) <= 0:
+        logger.error("max-gaussians 必须为正整数: %s", args.max_gaussians)
+        sys.exit(1)
+
     # --resume-dir 时 workdir 强制指向该目录
     workdir = Path(args.workdir)
     if args.resume_dir is not None:
@@ -266,58 +438,73 @@ def run_pipeline(args: argparse.Namespace) -> None:
     device = resolve_device(args.device)
     logger.info("使用设备: %s", device)
 
+    sfm_meta = build_sfm_meta(
+        pose_estimator=args.pose_estimator,
+        feature_type=args.feature_type,
+        use_focal_guess=bool(args.use_focal_guess),
+        enable_loop=not args.no_loop,
+        enable_pgo=not args.no_pgo,
+        enable_global_matching=bool(args.global_matching),
+        self_calibrate=not args.no_self_calibrate,
+        self_calib_iter=bool(args.self_calib_iter),
+        rot_edge_weight=args.rot_edge_weight,
+        pose_outlier_deg=args.pose_outlier_deg,
+        ba_threads=args.ba_threads,
+        feat_workers=args.feat_workers,
+        use_accel=not args.no_accel,
+        pnp_probe=bool(args.pnp_probe),
+    )
+
     frame_dir = workdir / "frames"
     poses_dir = workdir / "poses"
     poses_dir.mkdir(exist_ok=True)
 
     logger.info("=" * 60)
-    logger.info("  视频 → 3D 高斯泼溅")
+    logger.info("  %s → 3D 高斯泼溅", "图片集" if input_mode == "images" else "视频")
     logger.info("=" * 60)
 
-    # 步骤 1：提取帧
-    logger.info("[1/5] 正在提取帧...")
+    # 步骤 1：提取帧 / 整理图片集
+    logger.info(
+        "[1/5] 正在%s...",
+        "整理图片集帧" if input_mode == "images" else "提取帧",
+    )
     t0 = time.time()
 
     frame_paths_file = workdir / "frame_paths.txt"
     meta_path = workdir / "frame_meta.json"
 
+    if input_mode == "images":
+        input_meta = build_frame_meta(
+            images_dir=images_arg,
+            scale=args.scale,
+            max_frames=args.max_frames,
+            feature_type=args.feature_type,
+        )
+    else:
+        input_meta = build_frame_meta(
+            video_path=video_arg,
+            scale=args.scale,
+            fps=args.fps,
+            sampling_mode=args.sampling_mode,
+            min_frames=args.min_frames,
+            max_frames=args.max_frames,
+            feature_type=args.feature_type,
+        )
+
     can_reuse_frames = frame_paths_file.exists()
 
-    # 提取参数（video / scale / fps / sampling_mode / feature_type）任一变化
-    # 都会改变下游语义，需要作废所有缓存。
+    # 输入参数（来源 / scale / fps / sampling_mode / 帧数范围 / feature_type 等）
+    # 任一变化都会改变下游语义，需要作废所有缓存。
     if can_reuse_frames and meta_path.exists():
         try:
             old_meta = json.loads(meta_path.read_text())
         except Exception:
             old_meta = {}
 
-        mismatch_reasons = []
-        old_video = old_meta.get("video")
-        old_scale = old_meta.get("scale")
-        old_fps = old_meta.get("fps")
-        old_sampling = old_meta.get("sampling_mode")
-        old_feature = old_meta.get("feature_type")
-
-        if old_video is not None and os.path.abspath(str(old_video)) != os.path.abspath(args.video):
-            mismatch_reasons.append(
-                f"video {os.path.basename(str(old_video))} → {os.path.basename(args.video)}"
-            )
-        if old_scale is not None and abs(float(old_scale) - float(args.scale)) >= 1e-6:
-            mismatch_reasons.append(f"scale {old_scale} → {args.scale:.2f}")
-        if old_fps is not None and abs(float(old_fps) - float(args.fps)) >= 1e-6:
-            mismatch_reasons.append(f"fps {old_fps} → {args.fps}")
-        if old_sampling is not None and old_sampling != args.sampling_mode:
-            mismatch_reasons.append(
-                f"sampling_mode {old_sampling} → {args.sampling_mode}"
-            )
-        if old_feature is not None and old_feature != args.feature_type:
-            mismatch_reasons.append(
-                f"feature_type {old_feature} → {args.feature_type}"
-            )
-
+        mismatch_reasons = compare_frame_meta(old_meta, input_meta)
         if mismatch_reasons:
             logger.warning(
-                "  提取参数变化（%s），重新提取帧并作废下游缓存（位姿 / 高斯 / 检查点）",
+                "  输入参数变化（%s），重新准备帧并作废下游缓存（位姿 / 高斯 / 检查点）",
                 "; ".join(mismatch_reasons),
             )
             can_reuse_frames = False
@@ -328,6 +515,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
                 workdir / "intrinsics.npy",
                 workdir / "poses.npy",
                 workdir / "sparse_points.npy",
+                workdir / "sparse_points.ply",
             ):
                 try:
                     if stale.exists():
@@ -342,41 +530,83 @@ def run_pipeline(args: argparse.Namespace) -> None:
         frame_paths = [p.strip() for p in frame_paths_file.read_text().splitlines()]
         logger.info("已从 %s 加载 %d 帧", workdir, len(frame_paths))
     else:
-        smart_sampling = args.sampling_mode != "uniform"
-        two_stage = args.sampling_mode == "two-stage"
+        if input_mode == "images":
+            try:
+                frame_paths = prepare_image_frames(
+                    image_dir=str(images_arg),
+                    output_dir=str(frame_dir),
+                    scale=args.scale,
+                    max_frames=args.max_frames,
+                )
+            except (ValueError, OSError) as e:
+                logger.error("图片集准备失败: %s", e)
+                sys.exit(1)
+            logger.info("已从图片集准备 %d 帧（耗时 %.1fs）",
+                        len(frame_paths), time.time() - t0)
+        else:
+            smart_sampling = args.sampling_mode != "uniform"
+            two_stage = args.sampling_mode == "two-stage"
 
-        frame_paths = extract_frames(
-            video_path=args.video,
-            output_dir=str(frame_dir),
-            fps=args.fps,
-            scale=args.scale,
-            min_frames=args.min_frames,
-            max_frames=args.max_frames,
-            smart_sampling=smart_sampling,
-            two_stage=two_stage,
-            poses_output_dir=str(poses_dir / "coarse_poses") if two_stage else None,
-            optical_flow_method="farneback",
-            feature_type=args.feature_type,
-        )
+            frame_paths = extract_frames(
+                video_path=str(video_arg),
+                output_dir=str(frame_dir),
+                fps=args.fps,
+                scale=args.scale,
+                min_frames=args.min_frames,
+                max_frames=args.max_frames,
+                smart_sampling=smart_sampling,
+                two_stage=two_stage,
+                poses_output_dir=str(poses_dir / "coarse_poses") if two_stage else None,
+                optical_flow_method="farneback",
+                feature_type=args.feature_type,
+            )
+            logger.info("已提取 %d 帧（耗时 %.1fs）", len(frame_paths), time.time() - t0)
         frame_paths_file.write_text("\n".join(frame_paths))
-        meta_path.write_text(json.dumps({
-            "video": os.path.abspath(args.video),
-            "scale": args.scale,
-            "fps": args.fps,
-            "sampling_mode": args.sampling_mode,
-            "feature_type": args.feature_type,
-        }))
-        logger.info("已提取 %d 帧（耗时 %.1fs）", len(frame_paths), time.time() - t0)
+        meta_path.write_text(json.dumps(input_meta))
 
     if len(frame_paths) < 2:
-        logger.error("至少需要 2 帧。")
+        logger.error(
+            "图片集至少需要 2 张有效图片。"
+            if input_mode == "images" else "至少需要 2 帧。"
+        )
         sys.exit(1)
+
+    # 位姿估计参数变化时作废位姿 / 高斯 / 检查点缓存（帧本身仍可复用）。
+    sfm_meta_path = workdir / "sfm_meta.json"
+    old_sfm_meta = None
+    if sfm_meta_path.exists():
+        try:
+            old_sfm_meta = json.loads(sfm_meta_path.read_text())
+        except Exception:
+            old_sfm_meta = {}
+    sfm_reasons = compare_sfm_meta(old_sfm_meta, sfm_meta)
+    if sfm_reasons:
+        logger.warning(
+            "  SfM 参数变化（%s），作废下游缓存（位姿 / 高斯 / 检查点）",
+            "; ".join(sfm_reasons),
+        )
+        for stale in (
+            workdir / "intrinsics.npy",
+            workdir / "poses.npy",
+            workdir / "sparse_points.npy",
+            workdir / "sparse_points.ply",
+            workdir / "gaussian_params.npz",
+            workdir / "training_state.pt",
+            workdir / "best_training_state.pt",
+        ):
+            try:
+                if stale.exists():
+                    stale.unlink()
+                    logger.info("  🗑  已删除过期文件 %s", stale.name)
+            except OSError as e:
+                logger.warning("  ⚠️  无法删除过期文件 %s: %s", stale.name, e)
+    sfm_meta_path.write_text(json.dumps(sfm_meta, ensure_ascii=False))
 
     # ---- 帧容器：按估算内存选 preload / LRU ----
     per_frame_mb = _estimate_frame_mb(frame_paths)
     total_mb = per_frame_mb * len(frame_paths)
     if total_mb > 4096:
-        # [B4] PGO / 多视图重三角化会非顺序访问关键帧，缓存随序列长度自适应
+        # 帧缓存总量 >4GB 时限制常驻帧数；LRU 上限 128–512 随序列长度调整，避免内存超支
         cache_n = min(512, max(128, len(frame_paths) // 2))
         frames = LazyFrames(frame_paths, preload=False, cache_size=cache_n)
         logger.info("帧缓存约 %.0fMB > 4GB，启用 LRU 滑窗（%d 帧上限）",
@@ -423,22 +653,41 @@ def run_pipeline(args: argparse.Namespace) -> None:
             except (ImportError, RuntimeError) as e:
                 logger.error("COLMAP 失败: %s。请安装 COLMAP 或改用 --pose-estimator opencv。", e)
                 sys.exit(1)
-        else:  # opencv
+        else:  # opencv（内置自研 SfM 后端）
             try:
+                logger.info(
+                    "自研 SfM 配置：特征=%s，初始焦距猜测=%s，自标定=%s，回环=%s，PGO=%s，"
+                    "全局匹配=%s，Cython 加速=%s",
+                    args.feature_type,
+                    "开" if args.use_focal_guess else "关",
+                    "开" if not args.no_self_calibrate else "关",
+                    "开" if not args.no_loop else "关",
+                    "开" if not args.no_pgo else "关",
+                    "开" if args.global_matching else "关",
+                    "开" if not args.no_accel else "关",
+                )
                 sfm_result = estimate_poses(
                     frame_paths,
                     min_inliers=25,
                     feature_type=args.feature_type,
                     focal_guess=focal_guess,
                     aspect_ratio=1.0,
-                    # [B1] 用户可控的回环 / PGO 开关
                     enable_loop=not args.no_loop,
                     enable_pgo=not args.no_pgo,
+                    enable_global_matching=bool(args.global_matching),
+                    self_calibrate=not args.no_self_calibrate,
+                    self_calib_iter=bool(args.self_calib_iter),
+                    rot_edge_weight=args.rot_edge_weight,
+                    pose_outlier_deg=args.pose_outlier_deg,
+                    ba_threads=args.ba_threads,
+                    feat_workers=args.feat_workers,
+                    use_accel=not args.no_accel,
+                    pnp_probe=bool(args.pnp_probe),
                 )
                 K = sfm_result.intrinsics.K
                 poses = sfm_result.poses
                 sparse_points = sfm_result.xyz
-            except RuntimeError as e:
+            except (RuntimeError, ValueError, FileNotFoundError, OSError) as e:
                 logger.error("位姿估算失败: %s", e)
                 logger.error(
                     "建议：改用 --pose-estimator colmap，"
@@ -446,7 +695,6 @@ def run_pipeline(args: argparse.Namespace) -> None:
                 )
                 sys.exit(1)
 
-            # [B2] 结构化 SfM 诊断
             if sfm_result.frame_status is not None:
                 st = Counter(sfm_result.frame_status)
                 logger.info("SfM 帧状态: %s", dict(st))
@@ -464,7 +712,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
                         n_lost, len(frame_paths),
                     )
 
-            # [B3] 导出稀疏点云，便于外部工具检查 SfM 质量
+            # 导出稀疏点云，便于外部工具检查 SfM 质量
             try:
                 sparse_ply = workdir / "sparse_points.ply"
                 _write_xyzrgb_ply(
@@ -487,20 +735,22 @@ def run_pipeline(args: argparse.Namespace) -> None:
     while len(poses) < len(frame_paths):
         poses.append(None)
 
-    # [A1] 用 frame_status 判定有效位姿数，而非 poses 里是否有 None
+    # 用 frame_status 判定有效位姿数，而非 poses 里是否有 None
     if sfm_result is not None and sfm_result.frame_status is not None:
-        lost_or_invalid = sum(
-            1 for st in sfm_result.frame_status
-            if st in (FrameStatus.LOST, FrameStatus.INVALID)
+        statuses = sfm_result.frame_status
+        valid_count = sum(
+            1 for i, p in enumerate(poses)
+            if p is not None
+            and i < len(statuses)
+            and statuses[i] not in (FrameStatus.LOST, FrameStatus.INVALID)
         )
-        valid_count = len(frame_paths) - lost_or_invalid
     else:
         valid_count = sum(1 for p in poses if p is not None)
     logger.info("共 %d 帧，其中 %d 帧位姿有效（耗时 %.1fs）",
                 len(frame_paths), valid_count, time.time() - t0)
 
     if valid_count < 3:
-        logger.error("有效位姿过少。请检查视频质量，或改用 --pose-estimator colmap。")
+        logger.error("有效位姿过少。请检查输入素材（视频/图片集）质量，或改用 --pose-estimator colmap。")
         sys.exit(1)
 
     # 步骤 3：初始化高斯
@@ -568,7 +818,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
             logger.error(
                 "初始化高斯数为 0：sparse_points=%d，colors=%d。"
                 "可能原因：SfM 未产出有效点云，或点云被全部剔除。"
-                "请检查视频质量，或改用 --pose-estimator colmap。",
+                "请检查输入素材质量，或改用 --pose-estimator colmap。",
                 len(sparse_points), len(colors),
             )
             sys.exit(1)
@@ -599,16 +849,16 @@ def run_pipeline(args: argparse.Namespace) -> None:
     gaussians = Gaussian3D()
     gaussians.initialize_from_dict(gauss_init, device=device)
 
-    # max_gaussians 只覆盖密度上限，光栅化器参数仍按设备自动分档
-    render_config = auto_tune_config(device=device)
+    # max_gaussians 只覆盖密度上限，光栅化器参数仍按设备与帧分辨率自动分档
+    render_config = auto_tune_config(device=device, image_width=w, image_height=h)
     if args.max_gaussians is not None and args.max_gaussians != render_config.max_gaussians:
         old_max = render_config.max_gaussians
         render_config = replace(render_config, max_gaussians=int(args.max_gaussians))
         logger.info("max_gaussians 覆盖：%d → %d", old_max, render_config.max_gaussians)
 
-    logger.info("渲染配置（设备=%s）：raster_chunk=%d radius_max=%d max_span=%d "
+    logger.info("渲染配置（设备=%s，帧 %dx%d）：raster_chunk=%d radius_max=%d max_span=%d "
                 "max_gaussians=%d (来源=%s, 硬件 %.1fGB)",
-                device, render_config.raster_chunk, render_config.radius_max,
+                device, w, h, render_config.raster_chunk, render_config.radius_max,
                 render_config.max_span, render_config.max_gaussians,
                 render_config.source, render_config.hardware_gb)
 
@@ -629,7 +879,6 @@ def run_pipeline(args: argparse.Namespace) -> None:
         use_amp=args.amp,
     )
 
-    # [A1] LOST / INVALID 帧不喂给训练
     train_poses = _build_train_poses(poses, sfm_result, len(frame_paths))
 
     start_epoch = 1
@@ -706,13 +955,44 @@ def cli(argv: list[str] = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    if args.max_gaussians is not None and int(args.max_gaussians) <= 0:
+        logger.error("max-gaussians 必须为正整数: %s", args.max_gaussians)
+        sys.exit(1)
+    if args.device == "cuda" and not torch.cuda.is_available():
+        logger.error("CUDA 不可用，无法使用 --device cuda")
+        sys.exit(1)
+
     if args.show_config:
-        print_render_config(resolve_device(args.device))
+        if args.scale is not None and not (0.0 < float(args.scale) <= 1.0):
+            logger.error("scale 必须在 (0, 1] 范围内: %s", args.scale)
+            sys.exit(1)
+        probe_w, probe_h = probe_input_dims_for_show_config(args)
+        print_render_config(resolve_device(args.device), probe_w, probe_h,
+                            max_gaussians=args.max_gaussians)
         sys.exit(0)
 
-    if not os.path.isfile(args.video):
-        logger.error("视频文件不存在: %s", args.video)
-        sys.exit(1)
+    if args.images:
+        if not os.path.isdir(args.images):
+            logger.error("图片文件夹不存在: %s", args.images)
+            sys.exit(1)
+        try:
+            n_images = len(list_image_files(args.images))
+        except OSError as e:
+            logger.error("无法读取图片文件夹: %s (%s)", args.images, e)
+            sys.exit(1)
+        if n_images == 0:
+            logger.error(
+                "图片文件夹中未找到支持的图片文件（jpg/jpeg/png/bmp/tif/tiff/webp）: %s",
+                args.images,
+            )
+            sys.exit(1)
+        if n_images < 2:
+            logger.error("图片集至少需要 2 张图片: %s（当前 %d 张）", args.images, n_images)
+            sys.exit(1)
+    else:
+        if not os.path.isfile(args.video):
+            logger.error("视频文件不存在: %s", args.video)
+            sys.exit(1)
 
     run_pipeline(args)
 
