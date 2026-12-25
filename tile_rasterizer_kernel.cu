@@ -1,17 +1,17 @@
-#define GS_ALPHA_CAP 0.99999f
-#define GS_C0 0.28209479177387814f
-#define GS_C1 0.4886025119029199f
-#define GS_C2 1.0925484305920792f
-#define GS_C2B 0.9461746957575601f
-#define GS_C2C -0.31539156525252005f
-#define GS_C2D 0.5462742152960396f
-#define GS_C3A 0.5900435899266435f
-#define GS_C3B 2.890611442640554f
-#define GS_C3C 0.4570457994644658f
-#define GS_C3D 0.3731763325901154f
-#define GS_C3E 1.445305721320277f
+#define TILE_ALPHA_CAP 0.99999f
+#define TILE_C0 0.28209479177387814f
+#define TILE_C1 0.4886025119029199f
+#define TILE_C2 1.0925484305920792f
+#define TILE_C2B 0.9461746957575601f
+#define TILE_C2C -0.31539156525252005f
+#define TILE_C2D 0.5462742152960396f
+#define TILE_C3A 0.5900435899266435f
+#define TILE_C3B 2.890611442640554f
+#define TILE_C3C 0.4570457994644658f
+#define TILE_C3D 0.3731763325901154f
+#define TILE_C3E 1.445305721320277f
 
-struct GsTileSplat {
+struct TileSplat {
     float mu_u, mu_v;
     float iA, iB, iC;
     float opa;
@@ -20,7 +20,7 @@ struct GsTileSplat {
     int g;
 };
 
-__device__ __forceinline__ float gs_warp_sum(float v) {
+__device__ __forceinline__ float tile_warp_sum(float v) {
     v += __shfl_down_sync(0xffffffffu, v, 16);
     v += __shfl_down_sync(0xffffffffu, v, 8);
     v += __shfl_down_sync(0xffffffffu, v, 4);
@@ -29,7 +29,7 @@ __device__ __forceinline__ float gs_warp_sum(float v) {
     return v;
 }
 
-__device__ __forceinline__ void gs_mat3_mul(const float* A, const float* B, float* O) {
+__device__ __forceinline__ void tile_mat3_mul(const float* A, const float* B, float* O) {
 #pragma unroll
     for (int i = 0; i < 3; ++i) {
 #pragma unroll
@@ -41,7 +41,7 @@ __device__ __forceinline__ void gs_mat3_mul(const float* A, const float* B, floa
     }
 }
 
-__device__ __forceinline__ void gs_mat3_mul_bt(const float* A, const float* B, float* O) {
+__device__ __forceinline__ void tile_mat3_mul_bt(const float* A, const float* B, float* O) {
 #pragma unroll
     for (int i = 0; i < 3; ++i) {
 #pragma unroll
@@ -53,13 +53,13 @@ __device__ __forceinline__ void gs_mat3_mul_bt(const float* A, const float* B, f
     }
 }
 
-__device__ __forceinline__ void gs_cov2d(
+__device__ __forceinline__ void tile_cov2d(
     const float* C, const float* R, float x, float y, float z,
     float fx, float fy, float* Bmat, float* M, float* cov)
 {
     float RC[9];
-    gs_mat3_mul(R, C, RC);
-    gs_mat3_mul_bt(RC, R, M);
+    tile_mat3_mul(R, C, RC);
+    tile_mat3_mul_bt(RC, R, M);
 
     float z2 = z * z;
     float B00 = fx / z;
@@ -80,82 +80,82 @@ __device__ __forceinline__ void gs_cov2d(
     cov[2] = bm11 * B11 + bm12 * B12;
 }
 
-__device__ __forceinline__ void gs_sh_basis(
+__device__ __forceinline__ void tile_sh_basis(
     float x, float y, float z, int deg, float* b)
 {
-    b[0] = GS_C0;
+    b[0] = TILE_C0;
     if (deg >= 1) {
-        b[1] = GS_C1 * y;
-        b[2] = GS_C1 * z;
-        b[3] = GS_C1 * x;
+        b[1] = TILE_C1 * y;
+        b[2] = TILE_C1 * z;
+        b[3] = TILE_C1 * x;
     }
     if (deg >= 2) {
-        b[4] = GS_C2 * x * y;
-        b[5] = GS_C2 * y * z;
-        b[6] = GS_C2B * z * z + GS_C2C;
-        b[7] = GS_C2 * x * z;
-        b[8] = GS_C2D * (x * x - y * y);
+        b[4] = TILE_C2 * x * y;
+        b[5] = TILE_C2 * y * z;
+        b[6] = TILE_C2B * z * z + TILE_C2C;
+        b[7] = TILE_C2 * x * z;
+        b[8] = TILE_C2D * (x * x - y * y);
     }
     if (deg >= 3) {
-        b[9] = GS_C3A * y * (3.0f * x * x - y * y);
-        b[10] = GS_C3B * x * y * z;
-        b[11] = GS_C3C * y * (5.0f * z * z - 1.0f);
-        b[12] = GS_C3D * z * (5.0f * z * z - 3.0f);
-        b[13] = GS_C3C * x * (5.0f * z * z - 1.0f);
-        b[14] = GS_C3E * z * (x * x - y * y);
-        b[15] = GS_C3A * x * (x * x - 3.0f * y * y);
+        b[9] = TILE_C3A * y * (3.0f * x * x - y * y);
+        b[10] = TILE_C3B * x * y * z;
+        b[11] = TILE_C3C * y * (5.0f * z * z - 1.0f);
+        b[12] = TILE_C3D * z * (5.0f * z * z - 3.0f);
+        b[13] = TILE_C3C * x * (5.0f * z * z - 1.0f);
+        b[14] = TILE_C3E * z * (x * x - y * y);
+        b[15] = TILE_C3A * x * (x * x - 3.0f * y * y);
     }
 }
 
-__device__ __forceinline__ void gs_sh_basis_deriv(
+__device__ __forceinline__ void tile_sh_basis_deriv(
     float x, float y, float z, int deg, float* b, float* db)
 {
-    b[0] = GS_C0;
+    b[0] = TILE_C0;
     db[0] = 0.0f; db[1] = 0.0f; db[2] = 0.0f;
     if (deg >= 1) {
-        b[1] = GS_C1 * y;
-        db[3] = 0.0f; db[4] = GS_C1; db[5] = 0.0f;
-        b[2] = GS_C1 * z;
-        db[6] = 0.0f; db[7] = 0.0f; db[8] = GS_C1;
-        b[3] = GS_C1 * x;
-        db[9] = GS_C1; db[10] = 0.0f; db[11] = 0.0f;
+        b[1] = TILE_C1 * y;
+        db[3] = 0.0f; db[4] = TILE_C1; db[5] = 0.0f;
+        b[2] = TILE_C1 * z;
+        db[6] = 0.0f; db[7] = 0.0f; db[8] = TILE_C1;
+        b[3] = TILE_C1 * x;
+        db[9] = TILE_C1; db[10] = 0.0f; db[11] = 0.0f;
     }
     if (deg >= 2) {
-        b[4] = GS_C2 * x * y;
-        db[12] = GS_C2 * y; db[13] = GS_C2 * x; db[14] = 0.0f;
-        b[5] = GS_C2 * y * z;
-        db[15] = 0.0f; db[16] = GS_C2 * z; db[17] = GS_C2 * y;
-        b[6] = GS_C2B * z * z + GS_C2C;
-        db[18] = 0.0f; db[19] = 0.0f; db[20] = 2.0f * GS_C2B * z;
-        b[7] = GS_C2 * x * z;
-        db[21] = GS_C2 * z; db[22] = 0.0f; db[23] = GS_C2 * x;
-        b[8] = GS_C2D * (x * x - y * y);
-        db[24] = 2.0f * GS_C2D * x; db[25] = -2.0f * GS_C2D * y; db[26] = 0.0f;
+        b[4] = TILE_C2 * x * y;
+        db[12] = TILE_C2 * y; db[13] = TILE_C2 * x; db[14] = 0.0f;
+        b[5] = TILE_C2 * y * z;
+        db[15] = 0.0f; db[16] = TILE_C2 * z; db[17] = TILE_C2 * y;
+        b[6] = TILE_C2B * z * z + TILE_C2C;
+        db[18] = 0.0f; db[19] = 0.0f; db[20] = 2.0f * TILE_C2B * z;
+        b[7] = TILE_C2 * x * z;
+        db[21] = TILE_C2 * z; db[22] = 0.0f; db[23] = TILE_C2 * x;
+        b[8] = TILE_C2D * (x * x - y * y);
+        db[24] = 2.0f * TILE_C2D * x; db[25] = -2.0f * TILE_C2D * y; db[26] = 0.0f;
     }
     if (deg >= 3) {
-        b[9] = GS_C3A * y * (3.0f * x * x - y * y);
-        db[27] = 6.0f * GS_C3A * x * y;
-        db[28] = 3.0f * GS_C3A * (x * x - y * y);
+        b[9] = TILE_C3A * y * (3.0f * x * x - y * y);
+        db[27] = 6.0f * TILE_C3A * x * y;
+        db[28] = 3.0f * TILE_C3A * (x * x - y * y);
         db[29] = 0.0f;
-        b[10] = GS_C3B * x * y * z;
-        db[30] = GS_C3B * y * z; db[31] = GS_C3B * x * z; db[32] = GS_C3B * x * y;
-        b[11] = GS_C3C * y * (5.0f * z * z - 1.0f);
-        db[33] = 0.0f; db[34] = GS_C3C * (5.0f * z * z - 1.0f); db[35] = 10.0f * GS_C3C * y * z;
-        b[12] = GS_C3D * z * (5.0f * z * z - 3.0f);
-        db[36] = 0.0f; db[37] = 0.0f; db[38] = GS_C3D * (15.0f * z * z - 3.0f);
-        b[13] = GS_C3C * x * (5.0f * z * z - 1.0f);
-        db[39] = GS_C3C * (5.0f * z * z - 1.0f); db[40] = 0.0f; db[41] = 10.0f * GS_C3C * x * z;
-        b[14] = GS_C3E * z * (x * x - y * y);
-        db[42] = 2.0f * GS_C3E * x * z; db[43] = -2.0f * GS_C3E * y * z;
-        db[44] = GS_C3E * (x * x - y * y);
-        b[15] = GS_C3A * x * (x * x - 3.0f * y * y);
-        db[45] = 3.0f * GS_C3A * (x * x - y * y);
-        db[46] = -6.0f * GS_C3A * x * y;
+        b[10] = TILE_C3B * x * y * z;
+        db[30] = TILE_C3B * y * z; db[31] = TILE_C3B * x * z; db[32] = TILE_C3B * x * y;
+        b[11] = TILE_C3C * y * (5.0f * z * z - 1.0f);
+        db[33] = 0.0f; db[34] = TILE_C3C * (5.0f * z * z - 1.0f); db[35] = 10.0f * TILE_C3C * y * z;
+        b[12] = TILE_C3D * z * (5.0f * z * z - 3.0f);
+        db[36] = 0.0f; db[37] = 0.0f; db[38] = TILE_C3D * (15.0f * z * z - 3.0f);
+        b[13] = TILE_C3C * x * (5.0f * z * z - 1.0f);
+        db[39] = TILE_C3C * (5.0f * z * z - 1.0f); db[40] = 0.0f; db[41] = 10.0f * TILE_C3C * x * z;
+        b[14] = TILE_C3E * z * (x * x - y * y);
+        db[42] = 2.0f * TILE_C3E * x * z; db[43] = -2.0f * TILE_C3E * y * z;
+        db[44] = TILE_C3E * (x * x - y * y);
+        b[15] = TILE_C3A * x * (x * x - 3.0f * y * y);
+        db[45] = 3.0f * TILE_C3A * (x * x - y * y);
+        db[46] = -6.0f * TILE_C3A * x * y;
         db[47] = 0.0f;
     }
 }
 
-extern "C" __global__ void gs_tile_preprocess(
+extern "C" __global__ void tile_preprocess(
     const float* __restrict__ positions,
     const float* __restrict__ cov3d,
     const float* __restrict__ sh_coeffs,
@@ -218,7 +218,7 @@ extern "C" __global__ void gs_tile_preprocess(
     float Bmat[6];
     float M[9];
     float cov[3];
-    gs_cov2d(C, R, cp0, cp1, z, fx, fy, Bmat, M, cov);
+    tile_cov2d(C, R, cp0, cp1, z, fx, fy, Bmat, M, cov);
     float A = cov[0];
     float Bb = cov[1];
     float Cc = cov[2];
@@ -298,7 +298,7 @@ extern "C" __global__ void gs_tile_preprocess(
     float dz = d1z / den2;
 
     float basis[16];
-    gs_sh_basis(dx, dy, dz, sh_degree, basis);
+    tile_sh_basis(dx, dy, dz, sh_degree, basis);
     int n_basis = (sh_degree + 1) * (sh_degree + 1);
     int sh_base = i * sh_count * 3;
     for (int c = 0; c < 3; ++c) {
@@ -323,7 +323,7 @@ extern "C" __global__ void gs_tile_preprocess(
     }
 }
 
-extern "C" __global__ void gs_tile_fill(
+extern "C" __global__ void tile_fill(
     const int* __restrict__ bbox,
     const int* __restrict__ flags,
     const float* __restrict__ depth,
@@ -358,7 +358,7 @@ extern "C" __global__ void gs_tile_fill(
     }
 }
 
-extern "C" __global__ void gs_tile_render_fwd(
+extern "C" __global__ void tile_render_fwd(
     const float* __restrict__ mu_u,
     const float* __restrict__ mu_v,
     const float* __restrict__ conic,
@@ -374,7 +374,7 @@ extern "C" __global__ void gs_tile_render_fwd(
     float* __restrict__ out_logT,
     int H, int W, int tiles_x, int tiles_y)
 {
-    __shared__ GsTileSplat sbatch[256];
+    __shared__ TileSplat sbatch[256];
     int tile = blockIdx.x;
     if (tile >= tiles_x * tiles_y) return;
 
@@ -400,7 +400,7 @@ extern "C" __global__ void gs_tile_render_fwd(
         if (nb > 256) nb = 256;
         if (tid < nb) {
             int g = sorted_idx[start + base + tid];
-            GsTileSplat s;
+            TileSplat s;
             s.mu_u = mu_u[g];
             s.mu_v = mu_v[g];
             s.iA = conic[3 * g + 0];
@@ -420,14 +420,14 @@ extern "C" __global__ void gs_tile_render_fwd(
         __syncthreads();
         if (in_img) {
             for (int k = 0; k < nb; ++k) {
-                GsTileSplat s = sbatch[k];
+                TileSplat s = sbatch[k];
                 if (px >= s.xmin && px < s.xmax && py >= s.ymin && py < s.ymax) {
                     float dx = (float)px - s.mu_u;
                     float dy = (float)py - s.mu_v;
                     float raw = -(s.iA * dx * dx + 2.0f * s.iB * dx * dy + s.iC * dy * dy) * 0.5f;
                     float e = raw > 0.0f ? 0.0f : raw;
                     float a = expf(e) * s.opa;
-                    float a_safe = a < GS_ALPHA_CAP ? a : GS_ALPHA_CAP;
+                    float a_safe = a < TILE_ALPHA_CAP ? a : TILE_ALPHA_CAP;
                     float T = expf(logT > -50.0f ? logT : -50.0f);
                     float w = a * T;
                     ar += w * s.c0;
@@ -452,7 +452,7 @@ extern "C" __global__ void gs_tile_render_fwd(
     }
 }
 
-extern "C" __global__ void gs_tile_render_bwd(
+extern "C" __global__ void tile_render_bwd(
     const float* __restrict__ mu_u,
     const float* __restrict__ mu_v,
     const float* __restrict__ conic,
@@ -471,7 +471,7 @@ extern "C" __global__ void gs_tile_render_bwd(
     float* __restrict__ g_background,
     int H, int W, int tiles_x, int tiles_y)
 {
-    __shared__ GsTileSplat sbatch[256];
+    __shared__ TileSplat sbatch[256];
     __shared__ float s_red[8][9];
     __shared__ float s_bg[8][3];
 
@@ -525,7 +525,7 @@ extern "C" __global__ void gs_tile_render_bwd(
         if (nb > 256) nb = 256;
         if (tid < nb) {
             int g = sorted_idx[start + base + tid];
-            GsTileSplat s;
+            TileSplat s;
             s.mu_u = mu_u[g];
             s.mu_v = mu_v[g];
             s.iA = conic[3 * g + 0];
@@ -544,7 +544,7 @@ extern "C" __global__ void gs_tile_render_bwd(
         }
         __syncthreads();
         for (int k = nb - 1; k >= 0; --k) {
-            GsTileSplat s = sbatch[k];
+            TileSplat s = sbatch[k];
             float lmu = 0.0f, lmv = 0.0f;
             float liA = 0.0f, liB = 0.0f, liC = 0.0f;
             float lopa = 0.0f, lcr = 0.0f, lcg = 0.0f, lcb = 0.0f;
@@ -555,7 +555,7 @@ extern "C" __global__ void gs_tile_render_bwd(
                 float e = raw > 0.0f ? 0.0f : raw;
                 float ex = expf(e);
                 float a = ex * s.opa;
-                float a_safe = a < GS_ALPHA_CAP ? a : GS_ALPHA_CAP;
+                float a_safe = a < TILE_ALPHA_CAP ? a : TILE_ALPHA_CAP;
                 float log_ta = log1pf(-a_safe);
                 log_remaining -= log_ta;
                 float S = log_remaining;
@@ -564,7 +564,7 @@ extern "C" __global__ void gs_tile_render_bwd(
                 float maskT = (S > -50.0f) ? 1.0f : 0.0f;
                 float gw = gcr * s.c0 + gcg * s.c1 + gcb * s.c2;
                 float g_logta = gL_total + suffix;
-                float mask_a = (a < GS_ALPHA_CAP) ? 1.0f : 0.0f;
+                float mask_a = (a < TILE_ALPHA_CAP) ? 1.0f : 0.0f;
                 float g_a = gw * T + g_logta * (-1.0f / (1.0f - a_safe)) * mask_a;
                 float g_raw = (raw < 0.0f) ? (g_a * a) : 0.0f;
 
@@ -582,7 +582,7 @@ extern "C" __global__ void gs_tile_render_bwd(
 
             float vals[9] = {lmu, lmv, liA, liB, liC, lopa, lcr, lcg, lcb};
 #pragma unroll
-            for (int j = 0; j < 9; ++j) vals[j] = gs_warp_sum(vals[j]);
+            for (int j = 0; j < 9; ++j) vals[j] = tile_warp_sum(vals[j]);
             if (lane == 0) {
 #pragma unroll
                 for (int j = 0; j < 9; ++j) s_red[warp][j] = vals[j];
@@ -598,9 +598,9 @@ extern "C" __global__ void gs_tile_render_bwd(
         }
     }
 
-    bg_r = gs_warp_sum(bg_r);
-    bg_g = gs_warp_sum(bg_g);
-    bg_b = gs_warp_sum(bg_b);
+    bg_r = tile_warp_sum(bg_r);
+    bg_g = tile_warp_sum(bg_g);
+    bg_b = tile_warp_sum(bg_b);
     if (lane == 0) {
         s_bg[warp][0] = bg_r;
         s_bg[warp][1] = bg_g;
@@ -621,7 +621,7 @@ extern "C" __global__ void gs_tile_render_bwd(
     }
 }
 
-extern "C" __global__ void gs_tile_preprocess_bwd(
+extern "C" __global__ void tile_preprocess_bwd(
     const float* __restrict__ positions,
     const float* __restrict__ cov3d,
     const float* __restrict__ sh_coeffs,
@@ -686,7 +686,7 @@ extern "C" __global__ void gs_tile_preprocess_bwd(
     float Bmat[6];
     float M[9];
     float cov[3];
-    gs_cov2d(C, R, cp0, cp1, z, fx, fy, Bmat, M, cov);
+    tile_cov2d(C, R, cp0, cp1, z, fx, fy, Bmat, M, cov);
     float A = cov[0];
     float Bb = cov[1];
     float Cc = cov[2];
@@ -743,22 +743,22 @@ extern "C" __global__ void gs_tile_preprocess_bwd(
     // gC = R^T * gM * R
     float Rt[9] = {R00, R10, R20, R01, R11, R21, R02, R12, R22};
     float tmpM[9];
-    gs_mat3_mul(Rt, gM, tmpM);
+    tile_mat3_mul(Rt, gM, tmpM);
     float gC[9];
-    gs_mat3_mul(tmpM, R, gC);
+    tile_mat3_mul(tmpM, R, gC);
 #pragma unroll
     for (int k = 0; k < 9; ++k) d_cov3d[9 * i + k] = gC[k];
 
     // gR = gM * R * C^T + gM^T * R * C
     float gMR[9];
-    gs_mat3_mul(gM, R, gMR);
+    tile_mat3_mul(gM, R, gMR);
     float termA[9];
-    gs_mat3_mul_bt(gMR, C, termA);
+    tile_mat3_mul_bt(gMR, C, termA);
     float gMt[9] = {gM[0], gM[3], gM[6], gM[1], gM[4], gM[7], gM[2], gM[5], gM[8]};
     float gMtR[9];
-    gs_mat3_mul(gMt, R, gMtR);
+    tile_mat3_mul(gMt, R, gMtR);
     float termB[9];
-    gs_mat3_mul(gMtR, C, termB);
+    tile_mat3_mul(gMtR, C, termB);
     float gR[9];
 #pragma unroll
     for (int k = 0; k < 9; ++k) gR[k] = termA[k] + termB[k];
@@ -812,19 +812,19 @@ extern "C" __global__ void gs_tile_preprocess_bwd(
         float sh0 = sh_coeffs[sh_base + 0];
         float sh1 = sh_coeffs[sh_base + 1];
         float sh2 = sh_coeffs[sh_base + 2];
-        float r0 = sh0 * GS_C0 + 0.5f;
-        float r1 = sh1 * GS_C0 + 0.5f;
-        float r2 = sh2 * GS_C0 + 0.5f;
+        float r0 = sh0 * TILE_C0 + 0.5f;
+        float r1 = sh1 * TILE_C0 + 0.5f;
+        float r2 = sh2 * TILE_C0 + 0.5f;
         float gu0 = (r0 > 0.0f && r0 < 1.0f) ? gcr : 0.0f;
         float gu1 = (r1 > 0.0f && r1 < 1.0f) ? gcg : 0.0f;
         float gu2 = (r2 > 0.0f && r2 < 1.0f) ? gcb : 0.0f;
-        d_sh[sh_base + 0] = GS_C0 * gu0;
-        d_sh[sh_base + 1] = GS_C0 * gu1;
-        d_sh[sh_base + 2] = GS_C0 * gu2;
+        d_sh[sh_base + 0] = TILE_C0 * gu0;
+        d_sh[sh_base + 1] = TILE_C0 * gu1;
+        d_sh[sh_base + 2] = TILE_C0 * gu2;
     } else {
         float basis[16];
         float dbasis[48];
-        gs_sh_basis_deriv(d2x, d2y, d2z, sh_degree, basis, dbasis);
+        tile_sh_basis_deriv(d2x, d2y, d2z, sh_degree, basis, dbasis);
         float g_un[3];
         float gcol[3] = {gcr, gcg, gcb};
         for (int c = 0; c < 3; ++c) {

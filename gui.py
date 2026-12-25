@@ -55,7 +55,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QPixmap, QImage, QFont, QColor, QPainter, QPen, QPainterPath,
-    QTextCursor, QTextBlockFormat, QTextCharFormat,
+    QTextCursor, QTextBlockFormat, QTextCharFormat, QCursor,
 )
 
 from frames import (
@@ -72,11 +72,77 @@ from frames import (
 )
 from poses import estimate_poses, CameraPose, FrameStatus
 from point_cloud import initialize_gaussians, sample_point_colors
-from gaussian import (
-    Gaussian3D, Trainer, LazyFrames, LossDivergenceError,
-    auto_tune_config,
-)
+import nvrtc_tile_rasterizer
+import pytorch_pixel_rasterizer
+from frame_cache import LazyFrames
 from exporter import export_training_checkpoint
+
+
+def format_duration(seconds: float) -> str:
+    """把秒数格式化为 小时/分钟/秒 文本，短时长保留一位小数。"""
+    seconds = max(0.0, float(seconds))
+    total = int(seconds)
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}小时{minutes:02d}分{secs:02d}秒"
+    if minutes > 0:
+        return f"{minutes}分{secs:02d}秒"
+    return f"{seconds:.1f}秒"
+
+
+def format_count_4(value: int) -> str:
+    """每四位插入英文逗号（万进制分组），如 633347 -> 63,3347。"""
+    s = str(int(value))
+    sign = "-" if s.startswith("-") else ""
+    digits = s.lstrip("-")
+    parts = []
+    while len(digits) > 4:
+        parts.insert(0, digits[-4:])
+        digits = digits[:-4]
+    if digits:
+        parts.insert(0, digits)
+    return sign + ",".join(parts)
+
+
+def _switch_trainer_to_pytorch(trainer, device, image_width, image_height):
+    """NVRTC 运行期失败时由 GUI 切换 PyTorch 逐像素后端（按 PyTorch 档位重算并修剪超限高斯）。"""
+    pt_cfg = pytorch_pixel_rasterizer.auto_tune_config(
+        device=device, image_width=image_width, image_height=image_height)
+    old_cap = int(trainer.adaptive_density.max_gaussians)
+    new_cap = min(old_cap, int(pt_cfg.max_gaussians))
+    if new_cap < old_cap:
+        trainer.adaptive_density.max_gaussians = new_cap
+        if trainer.gaussians.num_gaussians > new_cap:
+            n_pr = trainer.adaptive_density.prune(enforce_cap=True)
+            trainer.adaptive_density._cadence = 0
+            logger.warning("[NVRTC 回退] 按 PyTorch 上限裁剪 %d 个高斯，剩余 %d 个",
+                           n_pr, trainer.gaussians.num_gaussians)
+    cfg = replace(pt_cfg, max_gaussians=new_cap)
+    trainer.render_config = cfg
+    trainer.rasterizer = pytorch_pixel_rasterizer.make_rasterizer(
+        image_width, image_height, cfg)
+    logger.warning(
+        "[NVRTC 回退] 已切换 PyTorch 逐像素后端：raster_chunk=%d radius_max=%d max_gaussians=%s",
+        cfg.raster_chunk, cfg.radius_max, format_count_4(cfg.max_gaussians))
+    return cfg
+
+
+def _select_backend_and_config(device, image_width=None, image_height=None):
+    """同时引入 NVRTC / PyTorch 后端，按设备与 NVRTC 预检决定调用；NVRTC 不可用时回退 PyTorch。"""
+    if str(device).startswith("cuda") and torch.cuda.is_available():
+        ok, reason = nvrtc_tile_rasterizer.preflight(device)
+        if ok:
+            try:
+                cfg = nvrtc_tile_rasterizer.auto_tune_config(
+                    device=device, image_width=image_width, image_height=image_height)
+                return nvrtc_tile_rasterizer, cfg
+            except Exception as exc:
+                reason = str(exc) or type(exc).__name__
+        logger.warning("[AutoTune] NVRTC 不可用（%s），回退 PyTorch 逐像素后端", reason)
+    cfg = pytorch_pixel_rasterizer.auto_tune_config(
+        device=device, image_width=image_width, image_height=image_height)
+    return pytorch_pixel_rasterizer, cfg
 
 
 # ---------------------------------------------------------------------------
@@ -102,7 +168,11 @@ C = {
     "bg_sunken":          "#141a24",
     "bg_log":             "#080a0e",
     "bg_popup":           "#171d27",
+    "bg_dropdown":        "#1c2534",
+    "bg_dropdown_hover":  "#2c384b",
+    "border_dropdown":    "#3d4d65",
     "bg_item_hover":      "#1f2733",
+    "bg_selected":        "#2a446d",
     "border":             "#222a36",
     "border_light":       "#1a212b",
     "border_hover":       "#2f3947",
@@ -449,12 +519,14 @@ class StyledSpinBox(QWidget):
 
     valueChanged = Signal(int)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, formatter=None):
         super().__init__(parent)
         self._value = 0
         self._min_val = 0
         self._max_val = 9999
         self._single_step = 1
+        self._formatter = formatter or str
+        self._read_only = False
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -469,8 +541,8 @@ class StyledSpinBox(QWidget):
 
         self._edit = QLineEdit(self)
         self._edit.setAlignment(Qt.AlignCenter)
-        self._edit.setMaxLength(12)
-        self._edit.setText(str(self._value))
+        self._edit.setMaxLength(16)
+        self._edit.setText(self._formatter(self._value))
         self._edit.setStyleSheet(_spin_edit_qss())
         self._edit.returnPressed.connect(self._commit_value)
         self._edit.editingFinished.connect(self._commit_value)
@@ -489,36 +561,43 @@ class StyledSpinBox(QWidget):
         self._apply_edit_width()
 
     def _apply_edit_width(self):
-        lo_txt = str(self._min_val)
-        hi_txt = str(self._max_val)
+        lo_txt = self._formatter(self._min_val)
+        hi_txt = self._formatter(self._max_val)
         widest = lo_txt if len(lo_txt) > len(hi_txt) else hi_txt
         fm = self._edit.fontMetrics()
         text_w = fm.horizontalAdvance(widest)
         self._edit.setFixedWidth(max(int(text_w + 28), 64))
 
     def _increment(self):
+        if self._read_only:
+            return
         self._set_value(min(self._value + self._single_step, self._max_val))
 
     def _decrement(self):
+        if self._read_only:
+            return
         self._set_value(max(self._value - self._single_step, self._min_val))
 
     def _set_value(self, val):
         if val != self._value:
             self._value = val
-            self._edit.setText(str(val))
+            self._edit.setText(self._formatter(val))
             self.valueChanged.emit(val)
 
     def _commit_value(self):
+        if self._read_only:
+            return
         try:
-            val = int(self._edit.text())
+            raw = self._edit.text().replace(",", "").replace("，", "").strip()
+            val = int(raw)
             self._set_value(max(self._min_val, min(self._max_val, val)))
         except ValueError:
-            self._edit.setText(str(self._value))
+            self._edit.setText(self._formatter(self._value))
 
     def setValue(self, val):
         val = max(self._min_val, min(self._max_val, val))
         if val == self._value:
-            self._edit.setText(str(val))
+            self._edit.setText(self._formatter(val))
         else:
             self._set_value(val)
 
@@ -532,6 +611,18 @@ class StyledSpinBox(QWidget):
 
     def setSingleStep(self, step):
         self._single_step = step
+
+    def set_placeholder(self, text):
+        """显示占位文本（不改变内部数值，通常配合 set_read_only(True) 使用）。"""
+        self._edit.setText(text)
+
+    def set_read_only(self, read_only):
+        """只读状态：禁止输入与加减，但保持控件启用以便悬停提示正常显示。"""
+        self._read_only = bool(read_only)
+        self._edit.setReadOnly(self._read_only)
+
+    def is_read_only(self):
+        return self._read_only
 
 
 class StyledDoubleSpinBox(QWidget):
@@ -626,6 +717,71 @@ class StyledDoubleSpinBox(QWidget):
         self._single_step = step
 
 
+class _ChevronButton(QPushButton):
+    """自绘下拉箭头，避免依赖字体中的 ▼ 字形。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._open = False
+        self.setFixedSize(30, 34)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setAttribute(Qt.WA_Hover, True)
+
+    def set_open(self, is_open: bool):
+        is_open = bool(is_open)
+        if self._open != is_open:
+            self._open = is_open
+            self.update()
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        self.update()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self.update()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        if self.isEnabled() and (self.underMouse() or self._open or self.isDown()):
+            if self.isDown():
+                bg = QColor(C["bg_pressed"])
+            elif self._open:
+                bg = QColor(C["bg_hover"])
+            else:
+                bg = QColor(C["bg_item_hover"])
+            p.setPen(Qt.NoPen)
+            p.setBrush(bg)
+            p.drawRoundedRect(
+                QRectF(3, 5, self.width() - 6, self.height() - 10),
+                RADIUS_SM, RADIUS_SM,
+            )
+        if not self.isEnabled():
+            color = QColor(C["text_disabled"])
+        elif self.isDown():
+            color = QColor(C["accent_text"])
+        elif self._open or self.underMouse():
+            color = QColor(C["text_primary"])
+        else:
+            color = QColor(C["text_secondary"])
+        pen = QPen(color, 1.7)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        p.translate(self.width() / 2.0, self.height() / 2.0)
+        if self._open:
+            p.rotate(180.0)
+        path = QPainterPath()
+        path.moveTo(-4.2, -2.0)
+        path.lineTo(0.0, 2.2)
+        path.lineTo(4.2, -2.0)
+        p.drawPath(path)
+        p.end()
+
+
 class StyledComboBox(QWidget):
     """自绘下拉框，弹出独立 QFrame 列表。"""
 
@@ -636,9 +792,12 @@ class StyledComboBox(QWidget):
         self._items = []
         self._current_index = -1
         self._is_open = False
+        self._closing_by_code = False
+        self._suppress_arrow_toggle_until = 0.0
 
         self.setObjectName("styledCombo")
         self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setFocusPolicy(Qt.StrongFocus)
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -646,24 +805,24 @@ class StyledComboBox(QWidget):
 
         self._display = QLabel("—")
         self._display.setObjectName("comboDisplay")
-        self._display.setAlignment(Qt.AlignVCenter)
+        self._display.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
         layout.addWidget(self._display, stretch=1)
 
-        self._arrow_btn = QPushButton("▼")
+        self._arrow_btn = _ChevronButton()
         self._arrow_btn.setObjectName("comboArrow")
-        self._arrow_btn.setFixedSize(32, 34)
-        self._arrow_btn.setCursor(Qt.PointingHandCursor)
         self._arrow_btn.clicked.connect(self._toggle_popup)
         layout.addWidget(self._arrow_btn)
 
         self.setStyleSheet(f"""
             #styledCombo {{
                 background-color: {C['bg_input']};
-                border: 1px solid {C['border']};
+                border: 1px solid {C['border_dropdown']};
                 border-radius: {RADIUS_INPUT}px;
             }}
-            #styledCombo:hover {{ border-color: {C['border_hover']}; }}
-            #styledCombo[open="true"] {{ border-color: {C['border_focus']}; }}
+            #styledCombo:hover {{ border-color: {C['btn_hover_border']}; }}
+            #styledCombo:focus, #styledCombo[open="true"] {{
+                border-color: {C['border_focus']};
+            }}
             #styledCombo:disabled {{
                 background-color: {C['bg_panel']};
                 border-color: {C['border_light']};
@@ -672,33 +831,17 @@ class StyledComboBox(QWidget):
                 background: transparent;
                 border: none;
                 color: {C['text_primary']};
-                padding: 8px 8px 8px 14px;
+                padding: 0 4px 0 14px;
                 font-size: 13px;
                 font-family: {FONT_SANS};
             }}
             QLabel#comboDisplay:disabled {{ color: {C['text_disabled']}; }}
-            QPushButton#comboArrow {{
-                background: transparent;
-                color: {C['text_secondary']};
-                border: 1px solid transparent;
-                border-radius: {RADIUS_SM}px;
-                font-size: 12px;
-                padding: 0;
-                font-family: {FONT_SANS};
-            }}
-            QPushButton#comboArrow:focus {{ border-color: {C['border_focus']}; }}
-            QPushButton#comboArrow:hover {{
-                background-color: {C['bg_item_hover']};
-                color: {C['text_primary']};
-            }}
-            QPushButton#comboArrow:pressed {{
-                background-color: {C['bg_pressed']};
-                color: {C['accent_text']};
-            }}
-            QPushButton#comboArrow:disabled {{ color: {C['text_disabled']}; }}
         """)
 
-        self._popup = QFrame(None, Qt.Popup | Qt.FramelessWindowHint)
+        self._popup = QFrame(
+            None,
+            Qt.Popup | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint,
+        )
         self._popup.setObjectName("comboPopup")
         self._popup.setAttribute(Qt.WA_TranslucentBackground, True)
         self._popup.setStyleSheet(
@@ -711,29 +854,34 @@ class StyledComboBox(QWidget):
 
         self._list_widget = QListWidget()
         self._list_widget.setObjectName("comboList")
+        self._list_widget.setFrameShape(QFrame.NoFrame)
         self._list_widget.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._list_widget.setMouseTracking(True)
+        self._list_widget.viewport().setMouseTracking(True)
+        self._list_widget.viewport().setAttribute(Qt.WA_Hover, True)
         self._list_widget.setStyleSheet(f"""
             QListWidget#comboList {{
-                background-color: {C['bg_popup']};
+                background-color: {C['bg_dropdown']};
                 color: {C['text_primary']};
-                border: 1px solid {C['border']};
-                border-radius: {RADIUS_LG}px;
-                padding: {SPACING_1}px;
+                border: 1px solid {C['border_dropdown']};
+                border-radius: {RADIUS_BTN}px;
+                padding: 6px;
                 font-size: 13px;
                 font-family: {FONT_SANS};
                 outline: none;
             }}
             QListWidget#comboList::item {{
                 min-height: 30px;
-                padding: 8px 12px;
+                padding: 7px 10px;
                 border-radius: {RADIUS_INPUT}px;
             }}
             QListWidget#comboList::item:selected {{
-                background-color: {C['accent']};
-                color: {C['on_accent']};
+                background-color: {C['bg_selected']};
+                color: {C['text_primary']};
             }}
             QListWidget#comboList::item:hover:!selected {{
-                background-color: {C['bg_item_hover']};
+                background-color: {C['bg_dropdown_hover']};
                 color: {C['text_primary']};
             }}
             QListWidget#comboList::item:disabled {{ color: {C['text_muted']}; }}
@@ -748,14 +896,22 @@ class StyledComboBox(QWidget):
 
     def _set_open_property(self, is_open):
         self.setProperty("open", is_open)
+        self._arrow_btn.set_open(is_open)
         self.style().unpolish(self)
         self.style().polish(self)
         self.update()
 
     def eventFilter(self, obj, event):
         if obj is self._popup and event.type() in (QEvent.Hide, QEvent.Close):
+            was_open = self._is_open
             self._is_open = False
             self._set_open_property(False)
+            # 弹层展开时点击箭头：Qt.Popup 会先在点击外部时自动隐藏，
+            # 随后箭头仍会发出 clicked；标记一次抑制，避免“收起后又立刻打开”。
+            if (was_open and not self._closing_by_code
+                    and self._arrow_btn.rect().contains(
+                        self._arrow_btn.mapFromGlobal(QCursor.pos()))):
+                self._suppress_arrow_toggle_until = time.monotonic() + 0.4
         return super().eventFilter(obj, event)
 
     def addItems(self, items):
@@ -779,6 +935,9 @@ class StyledComboBox(QWidget):
         return self._items[self._current_index] if 0 <= self._current_index < len(self._items) else ""
 
     def _toggle_popup(self):
+        if time.monotonic() < self._suppress_arrow_toggle_until:
+            self._suppress_arrow_toggle_until = 0.0
+            return
         if self._is_open:
             self._close_popup()
         else:
@@ -786,24 +945,28 @@ class StyledComboBox(QWidget):
 
     def _open_popup(self):
         scr = QApplication.primaryScreen().geometry()
-        pos = self.mapToGlobal(QPoint(0, self.height()))
+        anchor = self.mapToGlobal(QPoint(0, self.height() + 2))
         self._popup.show()
         self._popup.raise_()
         self._popup.activateWindow()
 
-        ih = self._list_widget.sizeHintForRow(0) + 4
-        v = min(len(self._items), 5)
-        ph = v * ih + 8
-        list_w = self._list_widget.sizeHintForColumn(0) + 28
-        self._popup.resize(max(self._display.width() + 28, list_w), ph)
+        row_h = self._list_widget.sizeHintForRow(0)
+        v = min(max(len(self._items), 1), 5)
+        list_w = max(self.width(), self._list_widget.sizeHintForColumn(0) + 28)
+        list_h = v * row_h + 14  # 上下 6px 内边距 + 1px 边框
+        self._popup.resize(list_w, list_h)
 
-        x, y = pos.x(), pos.y()
-        if x + self._popup.width() > scr.right():
-            x = scr.right() - self._popup.width()
-        if y + self._popup.height() > scr.bottom():
-            y = pos.y() - self._popup.height()
+        x = anchor.x()
+        y = anchor.y()
+        if x + list_w > scr.right() + 1:
+            x = scr.right() + 1 - list_w
+        if y + list_h > scr.bottom() + 1:
+            anchor_top = self.mapToGlobal(QPoint(0, -2)).y()
+            y = anchor_top - list_h
+        if x < scr.left():
+            x = scr.left()
         if y < scr.top():
-            y = pos.y()
+            y = scr.top()
         self._popup.move(x, y)
 
         self._popup.setWindowOpacity(0.0)
@@ -813,7 +976,11 @@ class StyledComboBox(QWidget):
         self._list_widget.setFocus(Qt.PopupFocusReason)
 
     def _close_popup(self):
-        self._popup.hide()
+        self._closing_by_code = True
+        try:
+            self._popup.hide()
+        finally:
+            self._closing_by_code = False
         self._is_open = False
         self._set_open_property(False)
 
@@ -1718,12 +1885,12 @@ class PipelineWorker(QThread):
         self._log(f"\n[4/5] 正在训练 ({c['device']}，{c['num_epochs']} 轮)...")
         self._set_progress(45, "正在训练...")
 
-        gaussians = Gaussian3D()
+        # 由 GUI 后端选择器决定调用 NVRTC 或 PyTorch，并按对应模块重新推导参数
+        backend, auto_cfg = _select_backend_and_config(c["device"], w, h)
+        gaussians = backend.Gaussian3D()
         gaussians.initialize_from_dict(gauss_init, device=c["device"])
 
         render_config = c["render_config"]
-        auto_cfg = auto_tune_config(
-            device=c["device"], image_width=w, image_height=h)
         auto_cap = int(auto_cfg.max_gaussians)
         auto_mode = bool(c.get("max_gaussians_auto", False))
         if auto_mode:
@@ -1735,13 +1902,16 @@ class PipelineWorker(QThread):
             render_config = replace(auto_cfg, max_gaussians=eff_max)
             if eff_max != requested_max:
                 self._log(
-                    f"  [WARN] 手动高斯上限 {requested_max} 超过实际帧分辨率自动上限 "
-                    f"{auto_cap}，已按自动上限处理"
+                    f"  [WARN] 手动高斯上限 {format_count_4(requested_max)} 超过实际帧分辨率自动上限 "
+                    f"{format_count_4(auto_cap)}，已按自动上限处理"
                 )
+        chunk_desc = (
+            "" if render_config.source == "cuda-nvrtc"
+            else f"raster_chunk={render_config.raster_chunk} "
+        )
         self._log(
-            f"  渲染配置：raster_chunk={render_config.raster_chunk} "
-            f"radius_max={render_config.radius_max} "
-            f"max_gaussians={render_config.max_gaussians} "
+            f"  渲染配置：{chunk_desc}radius_max={render_config.radius_max} "
+            f"max_gaussians={format_count_4(render_config.max_gaussians)} "
             f"({render_config.source}, {render_config.hardware_gb:.1f}GB, 帧 {w}x{h})"
         )
         self.render_config_signal.emit({
@@ -1749,13 +1919,14 @@ class PipelineWorker(QThread):
             "width": int(w), "height": int(h),
         })
 
-        trainer = Trainer(
+        rasterizer = backend.make_rasterizer(w, h, render_config)
+        trainer = backend.Trainer(
             gaussians=gaussians,
             K=K,
             image_width=w,
             image_height=h,
             device=c["device"],
-            rasterizer=None,
+            rasterizer=rasterizer,
             sh_degree=c["sh_degree"],
             random_background=c["random_background"],
             train_focal=c["train_focal"],
@@ -1830,7 +2001,7 @@ class PipelineWorker(QThread):
                         start_frame=start_frame,
                     )
                     start_frame = 0
-                except LossDivergenceError as e:
+                except backend.LossDivergenceError as e:
                     self._log(f"\n  [LOSS DIVERGENCE] {e}")
                     trainer.save_training_state(pt_ckpt)
                     self.finished_signal.emit(False, "损失发散")
@@ -1855,7 +2026,7 @@ class PipelineWorker(QThread):
                     n_pruned = trainer.adaptive_density.prune(enforce_cap=True)
                     trainer.adaptive_density._cadence = 0
                     trainer._oom_reduced_max_gaussians = int(new_max)
-                    self._log(f"  已修剪 {n_pruned} 个高斯，当前 {current_n - n_pruned} 个，新上限 {new_max}")
+                    self._log(f"  已修剪 {n_pruned} 个高斯，当前 {current_n - n_pruned} 个，新上限 {format_count_4(new_max)}")
                     self.render_config_signal.emit({
                         "config": trainer.render_config, "auto_cap": auto_cap,
                         "is_auto": False, "width": int(w), "height": int(h), "oom": True,
@@ -1873,10 +2044,66 @@ class PipelineWorker(QThread):
                             checkpoint_path=pt_ckpt,
                             start_frame=0,
                         )
+                        start_frame = 0
                     except Exception as e2:
-                        self._log(f"  OOM 恢复后仍失败: {e2}")
+                        if getattr(trainer.render_config, "source", "") != "cuda-nvrtc":
+                            self._log(f"  OOM 恢复后仍失败: {e2}")
+                            trainer.save_training_state(pt_ckpt)
+                            self.finished_signal.emit(False, f"OOM 恢复失败: {e2}")
+                            return
+                        self._log(f"  NVRTC 执行失败（{e2}），回退 PyTorch 逐像素后端...")
+                        cfg_fb = _switch_trainer_to_pytorch(trainer, c["device"], w, h)
+                        auto_cap = int(cfg_fb.max_gaussians)
+                        self.render_config_signal.emit({
+                            "config": cfg_fb, "auto_cap": auto_cap,
+                            "is_auto": False, "width": int(w), "height": int(h),
+                            "fallback": True,
+                        })
+                        try:
+                            avg_loss = trainer.train_epoch(
+                                frames_iter=frames,
+                                camera_poses=train_poses,
+                                stop_event=self._stop_event,
+                                progress_callback=_prog,
+                                loss_threshold=1.0,
+                                checkpoint_path=pt_ckpt,
+                                start_frame=0,
+                            )
+                            start_frame = 0
+                        except Exception as e3:
+                            self._log(f"  回退 PyTorch 后仍失败: {e3}")
+                            trainer.save_training_state(pt_ckpt)
+                            self.finished_signal.emit(False, f"回退失败: {e3}")
+                            return
+                except Exception as e:
+                    if getattr(trainer.render_config, "source", "") != "cuda-nvrtc":
+                        self._log(f"\n  [ERROR] 训练过程中发生异常: {e}")
                         trainer.save_training_state(pt_ckpt)
-                        self.finished_signal.emit(False, f"OOM 恢复失败: {e2}")
+                        self.finished_signal.emit(False, str(e))
+                        return
+                    self._log(f"\n  [WARN] NVRTC 执行失败（{e}），回退 PyTorch 逐像素后端")
+                    cfg_fb = _switch_trainer_to_pytorch(trainer, c["device"], w, h)
+                    auto_cap = int(cfg_fb.max_gaussians)
+                    self.render_config_signal.emit({
+                        "config": cfg_fb, "auto_cap": auto_cap,
+                        "is_auto": False, "width": int(w), "height": int(h),
+                        "fallback": True,
+                    })
+                    try:
+                        avg_loss = trainer.train_epoch(
+                            frames_iter=frames,
+                            camera_poses=train_poses,
+                            stop_event=self._stop_event,
+                            progress_callback=_prog,
+                            loss_threshold=1.0,
+                            checkpoint_path=pt_ckpt,
+                            start_frame=0,
+                        )
+                        start_frame = 0
+                    except Exception as e2:
+                        self._log(f"  回退 PyTorch 后仍失败: {e2}")
+                        trainer.save_training_state(pt_ckpt)
+                        self.finished_signal.emit(False, f"回退失败: {e2}")
                         return
 
                 self._emit_epoch_loss(epoch, avg_loss)
@@ -1884,7 +2111,7 @@ class PipelineWorker(QThread):
 
                 elapsed = time.time() - training_start
                 current_gs = trainer.gaussians.num_gaussians
-                self._log(f"  轮次 {epoch:>5d}/{c['num_epochs']} | 损失: {avg_loss:.6f} | 耗时: {elapsed:.0f}s | 高斯数: {current_gs}")
+                self._log(f"  轮次 {epoch:>5d}/{c['num_epochs']} | 损失: {avg_loss:.6f} | 耗时: {format_duration(elapsed)} | 高斯数: {current_gs}")
 
                 if avg_loss < best_loss:
                     best_loss = avg_loss
@@ -2315,7 +2542,7 @@ class MainWindow(QMainWindow):
         self.focal_guess_cb.setToolTip(
             "以 1.0×图像长边作为初始像素焦距（约 53° 长边方向 FOV）\n"
             "传给位姿估算器，作为 E 矩阵与 PnP 的焦距初值。\n"
-            "仅在使用自研 SfM（OpenCV）位姿估算时生效；COLMAP 后端忽略此参数。"
+            "仅在使用内置 SfM（OpenCV）位姿估算时生效；COLMAP 后端忽略此参数。"
         )
 
         self.epochs_spin = StyledSpinBox()
@@ -2323,7 +2550,7 @@ class MainWindow(QMainWindow):
         self.epochs_spin.setValue(1000)
         self.epochs_spin.setSingleStep(100)
 
-        self.max_gaussians_spin = StyledSpinBox()
+        self.max_gaussians_spin = StyledSpinBox(formatter=format_count_4)
 
         self.sh_degree_combo = StyledComboBox()
         self.sh_degree_combo.addItems(["0 — 仅漫反射", "1 — 基础高光", "2 — 增强高光", "3 — 完整视角相关"])
@@ -2404,7 +2631,7 @@ class MainWindow(QMainWindow):
         self.loop_cb.setToolTip(
             "基于词袋（BoW）+ F/H 几何验证 + PnP RANSAC 检测回环。\n"
             "短序列或纯前向拍摄可关闭以加速，并避免误回环。\n"
-            "仅在使用自研 SfM（OpenCV）位姿估算时生效。"
+            "仅在使用内置 SfM（OpenCV）位姿估算时生效。"
         )
         self.loop_label = StyledLabel("回环检测:", font_size=11, color=C["text_secondary"])
 
@@ -2413,7 +2640,7 @@ class MainWindow(QMainWindow):
         self.pgo_cb.setToolTip(
             "在全局 BA 之后对关键帧位姿做位姿图优化（Cauchy 鲁棒核）。\n"
             "无回环时收益有限，可关闭以加速。\n"
-            "仅在使用自研 SfM（OpenCV）位姿估算时生效。"
+            "仅在使用内置 SfM（OpenCV）位姿估算时生效。"
         )
         self.pgo_label = StyledLabel("位姿图优化:", font_size=11, color=C["text_secondary"])
 
@@ -2422,7 +2649,7 @@ class MainWindow(QMainWindow):
         self.self_calib_cb.setToolTip(
             "无标定输入时在 BA 中估计径向畸变 k1；k1 显著时自动用去畸变特征重跑第二遍。\n"
             "关闭可避免第二遍重建（更快），但畸变较大的素材精度会下降。\n"
-            "仅在使用自研 SfM（OpenCV）位姿估算时生效。"
+            "仅在使用内置 SfM（OpenCV）位姿估算时生效。"
         )
         self.self_calib_label = StyledLabel("畸变自标定:", font_size=11, color=C["text_secondary"])
 
@@ -2430,7 +2657,7 @@ class MainWindow(QMainWindow):
         self.global_match_cb.setChecked(False)
         self.global_match_cb.setToolTip(
             "在回环检测之外增加全局匹配扩展，用于宽基线 / 无序图片集。\n"
-            "需要同时启用回环检测；仅在使用自研 SfM（OpenCV）位姿估算时生效。"
+            "需要同时启用回环检测；仅在使用内置 SfM（OpenCV）位姿估算时生效。"
         )
         self.global_match_label = StyledLabel("全局匹配:", font_size=11, color=C["text_secondary"])
 
@@ -2438,7 +2665,7 @@ class MainWindow(QMainWindow):
         self.sfm_accel_cb.setChecked(True)
         self.sfm_accel_cb.setToolTip(
             "启用 sfm_accel 加速内核；不可用或关闭时回退纯 Python，结果一致但较慢。\n"
-            "仅在使用自研 SfM（OpenCV）位姿估算时生效。"
+            "仅在使用内置 SfM（OpenCV）位姿估算时生效。"
         )
         self.sfm_accel_label = StyledLabel("SfM 加速:", font_size=11, color=C["text_secondary"])
 
@@ -2475,6 +2702,8 @@ class MainWindow(QMainWindow):
         }
         self._active_input_mode = "video"
         self.input_type_combo.currentTextChanged.connect(self._on_input_mode_changed)
+        self.video_edit.textChanged.connect(self._on_input_path_changed)
+        self.scale_spin.valueChanged.connect(self._on_scale_changed)
         self._on_input_mode_changed(self.input_type_combo.currentText())
 
         self._on_pose_estimator_changed(self.pose_estimator_combo.currentText())
@@ -2491,46 +2720,86 @@ class MainWindow(QMainWindow):
     def _get_render_config(self, device: Optional[str] = None,
                            image_width: Optional[int] = None,
                            image_height: Optional[int] = None):
-        """按设备与帧分辨率缓存 auto_tune_config 结果，避免重复探测显存/内存。"""
+        """按设备与帧分辨率缓存后端选择与配置推导结果，避免重复预检/探测。"""
         device = device or self._resolve_device()
         w = int(image_width) if image_width else 0
         h = int(image_height) if image_height else 0
         key = (device, w, h)
         if key not in self._render_cfg_cache:
-            self._render_cfg_cache[key] = auto_tune_config(
-                device=device, image_width=w or None, image_height=h or None)
+            _, cfg = _select_backend_and_config(device, w or None, h or None)
+            self._render_cfg_cache[key] = cfg
         return self._render_cfg_cache[key]
 
     def _max_gaussians_tooltip(self, device, cfg, image_w=None, image_h=None,
                                auto_cap=None, extra=""):
         cap = int(auto_cap if auto_cap is not None else cfg.max_gaussians)
+        cap_txt = format_count_4(cap)
         if cfg.source == "cuda-nvrtc":
             if image_w and image_h:
                 res_note = f"实际帧分辨率 {image_w}x{image_h}"
             else:
                 res_note = "参考分辨率 1920x1080（训练开始时按实际帧尺寸重算）"
-            head = f"当前设备（{device}）按{res_note}估算的自适应上限 {cap}"
+            head = f"当前设备（{device}）按{res_note}估算的自适应上限 {cap_txt}"
         elif cfg.source == "cpu":
-            head = f"当前设备（{device}）按系统内存 {cfg.hardware_gb:.1f}GB 分档的保守上限 {cap}"
+            head = f"当前设备（{device}）按系统内存 {cfg.hardware_gb:.1f}GB 分档的保守上限 {cap_txt}"
         else:
-            head = f"当前设备（{device}）PyTorch 回退档位（可用显存 {cfg.hardware_gb:.1f}GB）上限 {cap}"
+            head = f"当前设备（{device}）PyTorch 逐像素档位（可用显存 {cfg.hardware_gb:.1f}GB）上限 {cap_txt}"
         return (
             f"{head}，来源：{cfg.source}。\n"
             f"可在此范围内手动下调以降低显存/内存占用。{extra}"
         )
 
-    def _init_max_gaussians_spinbox(self):
-        device = self._resolve_device()
-        cfg = self._get_render_config(device)
-        self._current_render_cfg = cfg
-        auto_max = cfg.max_gaussians
-        self._auto_max_gaussians = auto_max
-        self.max_gaussians_spin.setRange(10000, auto_max)
-        self.max_gaussians_spin.setValue(auto_max)
-        self.max_gaussians_spin.setSingleStep(max(auto_max // 20, 5000))
+    def _set_max_gaussians_pending(self):
+        """尚未指定有效输入时，高斯上限保持待估算状态。"""
+        self._current_render_cfg = None
+        self._auto_max_gaussians = None
+        self.max_gaussians_spin.set_read_only(True)
+        self.max_gaussians_spin.setRange(10000, 10000)
+        self.max_gaussians_spin.setSingleStep(10000)
+        self.max_gaussians_spin.set_placeholder("—")
         self.max_gaussians_spin.setToolTip(
-            self._max_gaussians_tooltip(device, cfg, auto_cap=auto_max)
+            "请先选择视频文件或图片集文件夹，随后按实际帧尺寸估算自动高斯上限。"
         )
+
+    def _refresh_auto_max_gaussians(self):
+        """按当前输入（视频首帧 / 图片集首张 × 缩放）与设备估算自动高斯上限。"""
+        probe_w, probe_h = self._probe_input_dimensions()
+        if not probe_w or not probe_h:
+            self._set_max_gaussians_pending()
+            return
+        device = self._resolve_device()
+        cfg = self._get_render_config(device, probe_w, probe_h)
+        old_auto = self._auto_max_gaussians
+        old_val = self.max_gaussians_spin.value()
+        was_auto = (
+            old_auto is None
+            or self.max_gaussians_spin.is_read_only()
+            or old_val == int(old_auto)
+        )
+        auto_max = int(cfg.max_gaussians)
+        self._auto_max_gaussians = auto_max
+        self.max_gaussians_spin.set_read_only(False)
+        self.max_gaussians_spin.setRange(10000, auto_max)
+        val = auto_max if was_auto else max(10000, min(auto_max, old_val))
+        self.max_gaussians_spin.setValue(val)
+        self.max_gaussians_spin.setSingleStep(max(auto_max // 20, 5000))
+        extra = ""
+        if not was_auto and old_val > auto_max:
+            extra = "（手动值超过当前自动上限，已按自动上限处理）"
+        if was_auto or val == auto_max:
+            self._current_render_cfg = cfg
+        else:
+            self._current_render_cfg = replace(cfg, max_gaussians=int(val))
+        self.max_gaussians_spin.setToolTip(
+            self._max_gaussians_tooltip(
+                device, cfg, probe_w, probe_h, auto_max, extra)
+        )
+
+    def _on_input_path_changed(self, _text: str):
+        self._refresh_auto_max_gaussians()
+
+    def _on_scale_changed(self, _value: float):
+        self._refresh_auto_max_gaussians()
 
     def _probe_input_dimensions(self):
         """按当前输入类型与画面缩放估算实际帧尺寸 (w, h)；失败返回 (None, None)。"""
@@ -2578,7 +2847,7 @@ class MainWindow(QMainWindow):
         return max(ww, 2), max(hh, 2)
 
     def _on_device_changed(self, _text: str):
-        self._init_max_gaussians_spinbox()
+        self._refresh_auto_max_gaussians()
         is_cuda = self._resolve_device() == "cuda"
         self.amp_label.setVisible(is_cuda)
         self.amp_cb.setVisible(is_cuda)
@@ -2627,6 +2896,7 @@ class MainWindow(QMainWindow):
         for widget in (self.sampling_combo, self.fps_spin, self.min_frames_spin):
             self._frame_form.setRowVisible(widget, not is_images)
         self.image_mode_hint.setVisible(is_images)
+        self._refresh_auto_max_gaussians()
 
     def _apply_theme(self):
         self.setStyleSheet(f"""
@@ -2658,6 +2928,14 @@ class MainWindow(QMainWindow):
             QCheckBox:disabled {{ color: {C['text_disabled']}; }}
             QCheckBox::indicator {{ width: 16px; height: 16px; }}
             {_scrollbar_qss()}
+            QToolTip {{
+                background-color: {C['bg_popup']};
+                color: {C['text_primary']};
+                border: 1px solid {C['border_hover']};
+                padding: 4px 8px;
+                font-family: {FONT_SANS};
+                font-size: 13px;
+            }}
             QMessageBox {{ background-color: {C['bg_panel']}; }}
             QMessageBox QLabel {{
                 color: {C['text_primary']};
@@ -2802,14 +3080,16 @@ class MainWindow(QMainWindow):
         base_cfg = self._get_render_config(device, probe_w, probe_h)
         spin_max = int(self.max_gaussians_spin.value())
         is_auto = (
-            self._auto_max_gaussians is not None
-            and spin_max == int(self._auto_max_gaussians)
+            self._auto_max_gaussians is None
+            or self.max_gaussians_spin.is_read_only()
+            or spin_max == int(self._auto_max_gaussians)
         )
         pending_warn = None
         if is_auto:
             render_config = base_cfg
             self._auto_max_gaussians = base_cfg.max_gaussians
             self._current_render_cfg = base_cfg
+            self.max_gaussians_spin.set_read_only(False)
             self.max_gaussians_spin.setRange(10000, base_cfg.max_gaussians)
             self.max_gaussians_spin.setValue(base_cfg.max_gaussians)
             self.max_gaussians_spin.setSingleStep(max(base_cfg.max_gaussians // 20, 5000))
@@ -2822,12 +3102,13 @@ class MainWindow(QMainWindow):
             eff_max = spin_max
             if eff_max > base_cfg.max_gaussians:
                 pending_warn = (
-                    f"[WARN] 手动高斯上限 {eff_max} 超过当前分辨率自动上限 "
-                    f"{base_cfg.max_gaussians}，已按自动上限处理"
+                    f"[WARN] 手动高斯上限 {format_count_4(eff_max)} 超过当前分辨率自动上限 "
+                    f"{format_count_4(base_cfg.max_gaussians)}，已按自动上限处理"
                 )
                 eff_max = base_cfg.max_gaussians
             render_config = replace(base_cfg, max_gaussians=int(eff_max))
             spin_max = int(eff_max)
+            self.max_gaussians_spin.set_read_only(False)
             self.max_gaussians_spin.setRange(10000, base_cfg.max_gaussians)
             self.max_gaussians_spin.setValue(spin_max)
             self.max_gaussians_spin.setSingleStep(max(base_cfg.max_gaussians // 20, 5000))
@@ -2907,7 +3188,7 @@ class MainWindow(QMainWindow):
         self._log(f"[INFO] 训练轮次:  {config['num_epochs']}")
 
         tag = "自适应上限" if is_auto else "手动下调"
-        self._log(f"[INFO] 高斯上限:  {spin_max}（{tag}，按设备 {device}，"
+        self._log(f"[INFO] 高斯上限:  {format_count_4(spin_max)}（{tag}，按设备 {device}，"
                   f"硬件 {render_config.hardware_gb:.1f}GB）")
         if pending_warn:
             self._log(pending_warn)
@@ -2956,7 +3237,8 @@ class MainWindow(QMainWindow):
             self.max_gaussians_spin.setToolTip(
                 self._max_gaussians_tooltip(
                     self._resolve_device(), cfg, w, h, auto_cap,
-                    "（OOM 后已自动下调）" if info.get("oom") else "")
+                    "（OOM 后已自动下调）" if info.get("oom")
+                    else ("（NVRTC 执行失败，已回退 PyTorch 逐像素）" if info.get("fallback") else ""))
             )
         except Exception:
             pass

@@ -6,6 +6,6 @@ __pycache__/
 *.npz
 *.npy
 colmap-x64-windows-nocuda/
-gs_tile_raster/
+nvrtc_compiled_tile_rasterizer/
 temp/
 tools/

@@ -1,4 +1,4 @@
-"""进程内帧图像内存缓存。"""
+"""进程内帧图像内存缓存与帧懒加载（LazyFrames / 帧文件读取）。"""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import os
 import threading
 import time
 from collections import OrderedDict
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Union
 
 import cv2
 import numpy as np
@@ -179,3 +179,110 @@ def clear_cache() -> None:
 
 def cache_stats() -> Dict[str, float]:
     return get_default_cache().stats()
+
+
+# ---- 帧懒加载（LazyFrames） ----
+def _load_frame_from_path(path: str) -> np.ndarray:
+    import cv2
+    img = cv2.imread(path, cv2.IMREAD_COLOR)
+    if img is None:
+        raise FileNotFoundError(f"Cannot read frame: {path}")
+    return cv2.cvtColor(img, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+
+
+def _load_frame_raw(path: str) -> np.ndarray:
+    """读为 uint8 RGB，占用内存为 float32 的 1/4。"""
+    import cv2
+    img = cv2.imread(path, cv2.IMREAD_COLOR)
+    if img is None:
+        raise FileNotFoundError(f"Cannot read frame: {path}")
+    return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+
+
+class LazyFrames:
+    """帧容器：预载 uint8，按需转 float32。
+
+    LRU 缓存同样以 uint8 存储，避免调用方按 uint8 估算内存、
+    实际缓存 float32 造成 4 倍超支。
+    """
+
+    def __init__(self, sources: List[Union[str, np.ndarray]], preload: bool = True,
+                 cache_size: int = 0):
+        self._sources = sources
+        self._cache_size = max(0, cache_size)
+        self._cache: OrderedDict = OrderedDict()  # src -> uint8 ndarray
+        self._raw: Optional[List[Optional[np.ndarray]]] = None
+        self._hits = 0
+        self._misses = 0
+        if preload:
+            raw_list: List[Optional[np.ndarray]] = [None] * len(sources)
+            for i, src in enumerate(sources):
+                raw_list[i] = _load_frame_raw(src) if isinstance(src, str) else src
+            self._raw = raw_list
+
+    def __len__(self):
+        return len(self._sources)
+
+    def __iter__(self):
+        for idx in range(len(self._sources)):
+            yield self.__getitem__(idx)
+
+    def __getitem__(self, idx):
+        n = len(self._sources)
+        if isinstance(idx, slice):
+            return [self.__getitem__(i) for i in range(*idx.indices(n))]
+        if idx < 0:
+            idx += n
+        if idx < 0 or idx >= n:
+            raise IndexError(f"Frame index {idx} out of range [0, {n-1}]")
+        src = self._sources[idx]
+        if not isinstance(src, str):
+            return src
+
+        if self._cache_size > 0:
+            cached = self._cache.get(src)
+            if cached is not None:
+                self._hits += 1
+                self._cache.move_to_end(src)
+                return cached.astype(np.float32) / 255.0
+            self._misses += 1
+            raw = self._load_raw(src, idx)
+            self._cache[src] = raw
+            if len(self._cache) > self._cache_size:
+                self._cache.popitem(last=False)
+            return raw.astype(np.float32) / 255.0
+
+        return self._convert(src, idx)
+
+    def _load_raw(self, src: str, idx: int) -> np.ndarray:
+        """优先从预载 _raw 取 uint8；缺失时读盘。"""
+        if self._raw is not None:
+            raw = self._raw[idx]
+            if raw is not None:
+                return raw
+        return _load_frame_raw(src)
+
+    def _convert(self, src: str, idx: int) -> np.ndarray:
+        raw_frame = self._raw[idx] if self._raw is not None else None
+        if raw_frame is not None:
+            return raw_frame.astype(np.float32) / 255.0
+        return _load_frame_from_path(src)
+
+    def preload(self) -> None:
+        if self._raw is None:
+            self._raw = [None] * len(self._sources)
+        for i, src in enumerate(self._sources):
+            if isinstance(src, str) and self._raw[i] is None:
+                self._raw[i] = _load_frame_raw(src)
+            elif not isinstance(src, str):
+                self._raw[i] = src
+
+    def clear_cache(self) -> None:
+        self._cache.clear()
+
+    def cache_stats(self) -> Dict[str, int]:
+        return {"hits": self._hits, "misses": self._misses}
+
+    @property
+    def preloaded(self) -> bool:
+        return self._raw is not None

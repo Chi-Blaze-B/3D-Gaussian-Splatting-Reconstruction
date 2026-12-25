@@ -2,7 +2,7 @@
 基于 COLMAP 的位姿估计。
 
 封装 COLMAP CLI：特征提取 → 匹配 → 稀疏重建，
-输出与 poses.py 自研增量式 SfM 一致的 (CameraIntrinsics, [CameraPose], sparse_points)。
+输出与 poses.py 内置增量式 SfM 一致的 (CameraIntrinsics, [CameraPose], sparse_points)。
 """
 
 from __future__ import annotations

@@ -448,7 +448,7 @@ def compare_frame_meta(old_meta: dict, new_meta: dict) -> List[str]:
     return reasons
 
 
-# ---------- 自研 SfM 参数元数据 ----------
+# ---------- 内置 SfM 参数元数据 ----------
 def build_sfm_meta(
     *,
     pose_estimator: str = "opencv",

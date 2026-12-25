@@ -1,7 +1,10 @@
 """
-3D 高斯泼溅：核心模块、光栅化器与训练器。
-默认使用 NVRTC 逐瓦片光栅化后端（直接调用 PyTorch 自带 NVRTC 编译，无预编译 CUDA 扩展），
-不可用或异常时自动回退纯 PyTorch 逐像素实现。球谐函数最高 3 阶。
+NVRTC 逐瓦片 3DGS 光栅化器与 NVRTC 后端参数推导（默认主路径）。
+
+直接 ctypes 调用 PyTorch 自带的 NVRTC 把 `tile_rasterizer_kernel.cu` 编译为单个 CUBIN，
+再通过 CUDA Driver API (cuModuleLoadData + cuLaunchKernel) 加载/启动。
+本模块负责 Python ↔ CUDA C++ 的绑定转换（编译、加载、启动、autograd 衔接）、NVRTC 后端参数推导，
+以及 NVRTC 后端自持的训练循环（便于后续整体替换为 CUDA C++ 实现）；不依赖其他项目模块。
 """
 
 import os
@@ -15,7 +18,7 @@ import re
 import sys
 import threading
 from dataclasses import dataclass, field, replace
-from typing import Optional, List, Dict, Union, Callable, Tuple
+from typing import Dict, List, Optional, Tuple, Union, Callable
 from collections import OrderedDict
 
 import numpy as np
@@ -25,174 +28,25 @@ import torch.nn.functional as F
 
 logger = logging.getLogger(__name__)
 
-# ---------- 训练超参数 ----------
-LR_POSITIONS = 1.6e-4
-LR_LOG_SCALES = 5.0e-3
-LR_OPACITIES = 5.0e-2
-LR_ROTATIONS = 1.0e-3
-LR_SH = 2.5e-3
-LR_FOCAL = 1.0e-5
 
-DENSIFY_EVERY = 100
-PRUNE_EVERY = 1000
-GRAD_THRESH_BASE = 0.0002
-SCALE_THRESH = 0.01
-MIN_OPACITY = 0.005
-SH_WARMUP_STEPS = 200
-SSIM_WARMUP_STEPS = 500
-SSIM_WEIGHT_MAX = 0.2
-GRAD_CLIP_NORM = 10.0
-LOSS_THRESHOLD = 1.0
-CHECKPOINT_INTERVAL_STEPS = 500
-LR_DECAY_STEPS = 1000
-LR_DECAY_GAMMA = 0.998
-USE_LR_SCHEDULE = True
-
-
-# ---------- 硬件探测 ----------
+# ---------- 硬件探测（仅 NVRTC 参数推导所需） ----------
 
 def _detect_gpu_available_memory_gb(device_index: int = 0) -> float:
-    """可用显存（GB）。优先 free*0.95，失败退回 total*0.8。"""
+    """可用显存（GB）。优先 free，失败退回 total*0.9。"""
     if not torch.cuda.is_available():
         return 0.0
     try:
         free_bytes, _ = torch.cuda.mem_get_info(device_index)
-        usable = free_bytes * 0.95 / (1024 ** 3)
+        usable = free_bytes / (1024 ** 3)
         if usable > 0:
             return usable
     except Exception:
         pass
     try:
         total = torch.cuda.get_device_properties(device_index).total_memory
-        return total * 0.8 / (1024 ** 3)
+        return total * 0.9 / (1024 ** 3)
     except Exception:
         return 0.0
-
-
-def _detect_system_memory_gb() -> float:
-    """系统内存（GB）。psutil → sysconf → /proc/meminfo → Windows ctypes。"""
-    try:
-        import psutil  # type: ignore
-        return float(psutil.virtual_memory().total) / (1024 ** 3)
-    except Exception:
-        pass
-
-    if hasattr(os, "sysconf"):
-        try:
-            pages = os.sysconf("SC_PHYS_PAGES")
-            page_size = os.sysconf("SC_PAGE_SIZE")
-            if pages > 0 and page_size > 0:
-                return float(pages * page_size) / (1024 ** 3)
-        except (ValueError, OSError, AttributeError):
-            pass
-
-    try:
-        with open("/proc/meminfo", "r") as f:
-            for line in f:
-                if line.startswith("MemTotal:"):
-                    return float(line.split()[1]) / (1024 ** 2)
-    except Exception:
-        pass
-
-    if sys.platform == "win32":
-        try:
-            import ctypes
-
-            class _MEMORYSTATUSEX(ctypes.Structure):
-                _fields_ = [
-                    ("dwLength", ctypes.c_uint32),
-                    ("dwMemoryLoad", ctypes.c_uint32),
-                    ("ullTotalPhys", ctypes.c_uint64),
-                    ("ullAvailPhys", ctypes.c_uint64),
-                    ("ullTotalPageFile", ctypes.c_uint64),
-                    ("ullAvailPageFile", ctypes.c_uint64),
-                    ("ullTotalVirtual", ctypes.c_uint64),
-                    ("ullAvailVirtual", ctypes.c_uint64),
-                    ("ullAvailExtendedVirtual", ctypes.c_uint64),
-                ]
-
-            stat = _MEMORYSTATUSEX()
-            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
-                return float(stat.ullTotalPhys) / (1024 ** 3)
-        except Exception:
-            pass
-
-    return 0.0
-
-
-@dataclass
-class RenderConfig:
-    """光栅化器与高斯数量上限的硬件相关配置。"""
-    raster_chunk: int
-    radius_max: int
-    max_gaussians: int
-    source: str
-    hardware_gb: float
-
-    @property
-    def max_span(self) -> int:
-        return 2 * self.radius_max + 1
-
-
-def _tune_for_gpu(vram_gb: float) -> RenderConfig:
-    """纯 PyTorch 回退路径按可用显存分档（保守；NVRTC 路径见 _tune_for_nvrtc）。"""
-    if vram_gb < 4:
-        return RenderConfig(2048, 3, 150_000, "cuda", vram_gb)
-    if vram_gb < 6:
-        return RenderConfig(4096, 3, 250_000, "cuda", vram_gb)
-    if vram_gb < 8:
-        return RenderConfig(4096, 4, 350_000, "cuda", vram_gb)
-    if vram_gb < 12:
-        return RenderConfig(4096, 4, 500_000, "cuda", vram_gb)
-    if vram_gb < 16:
-        return RenderConfig(4096, 4, 700_000, "cuda", vram_gb)
-    if vram_gb < 24:
-        return RenderConfig(4096, 5, 1_000_000, "cuda", vram_gb)
-    return RenderConfig(4096, 5, 1_500_000, "cuda", vram_gb)
-
-
-def _tune_for_cpu(ram_gb: float) -> RenderConfig:
-    """按系统内存分档。max_gaussians 保守是为限制 CPU 渲染时间，而非防内存溢出。"""
-    if ram_gb < 8:
-        return RenderConfig(32, 3, 50_000, "cpu", ram_gb)
-    if ram_gb < 16:
-        return RenderConfig(48, 3, 100_000, "cpu", ram_gb)
-    if ram_gb < 32:
-        return RenderConfig(64, 4, 200_000, "cpu", ram_gb)
-    if ram_gb < 64:
-        return RenderConfig(96, 4, 300_000, "cpu", ram_gb)
-    if ram_gb < 128:
-        return RenderConfig(128, 4, 400_000, "cpu", ram_gb)
-    return RenderConfig(192, 4, 600_000, "cpu", ram_gb)
-
-
-# NVRTC 逐瓦片后端显存预算（GTX 1050 Ti 4GB 实测拟合，含 Adam/SSIM/稠密化瞬时）：
-# 单步峰值 ≈ 16 MiB + 0.00024 MiB/像素 + 0.00112 MiB/高斯；
-# 稠密化瞬时峰值 ≈ 100 MiB + 0.00235 MiB/高斯（按 40% 分裂的最坏情况）。
-_NVRTC_RADIUS_MAX = 16
-_NVRTC_MIN_GAUSSIANS = 10_000
-_NVRTC_MAX_GAUSSIANS = 3_000_000
-_NVRTC_REF_WIDTH = 1920
-_NVRTC_REF_HEIGHT = 1080
-_NVRTC_STEP_BUDGET_FRAC = 0.76
-_NVRTC_DENSIFY_BUDGET_FRAC = 0.72
-_NVRTC_STEP_FIXED_MIB = 16.0
-_NVRTC_STEP_MIB_PER_PIXEL = 0.00024
-_NVRTC_STEP_MIB_PER_GAUSS = 0.00112
-_NVRTC_DENSIFY_FIXED_MIB = 100.0
-_NVRTC_DENSIFY_MIB_PER_GAUSS = 0.00235
-_PYTORCH_FALLBACK_RADIUS_MAX = 3
-
-
-def _resolve_tune_pixels(image_width: Optional[int], image_height: Optional[int]):
-    """返回 (像素数, 显示标签, 是否为实际分辨率)。缺省按 1920×1080 参考估算。"""
-    w = int(image_width) if image_width is not None else 0
-    h = int(image_height) if image_height is not None else 0
-    if w > 0 and h > 0:
-        return float(w) * float(h), f"{w}x{h}", True
-    return (float(_NVRTC_REF_WIDTH * _NVRTC_REF_HEIGHT),
-            f"{_NVRTC_REF_WIDTH}x{_NVRTC_REF_HEIGHT}（参考）", False)
 
 
 def _resolve_tune_device_index(device: Optional[str], device_index: int) -> int:
@@ -213,6 +67,50 @@ def _resolve_tune_device_index(device: Optional[str], device_index: int) -> int:
     return int(device_index)
 
 
+# ---------- NVRTC 后端参数推导（独立于 PyTorch 档位） ----------
+@dataclass
+class RenderConfig:
+    """NVRTC 逐瓦片后端的渲染配置。"""
+    raster_chunk: int
+    radius_max: int
+    max_gaussians: int
+    source: str
+    hardware_gb: float
+
+    @property
+    def max_span(self) -> int:
+        return 2 * self.radius_max + 1
+
+
+# NVRTC 逐瓦片后端显存预算（GTX 1050 Ti 4GB 实测拟合，含 Adam/SSIM/稠密化瞬时）：
+# 单步峰值 ≈ 16 MiB + 0.00024 MiB/像素 + 0.00112 MiB/高斯；
+# 稠密化瞬时峰值 ≈ 100 MiB + 0.00235 MiB/高斯（按 40% 分裂的最坏情况）。
+_NVRTC_RADIUS_MAX = 16
+_NVRTC_MIN_GAUSSIANS = 10_000
+_NVRTC_MAX_GAUSSIANS = 3_000_000
+_NVRTC_CAP_STEP = 10_000  # 自动上限向上取整到万
+_NVRTC_REF_WIDTH = 1920
+_NVRTC_REF_HEIGHT = 1080
+_NVRTC_STEP_BUDGET_FRAC = 0.76
+_NVRTC_DENSIFY_BUDGET_FRAC = 0.72
+_NVRTC_STEP_FIXED_MIB = 16.0
+_NVRTC_STEP_MIB_PER_PIXEL = 0.00024
+_NVRTC_STEP_MIB_PER_GAUSS = 0.00112
+_NVRTC_DENSIFY_FIXED_MIB = 100.0
+_NVRTC_DENSIFY_MIB_PER_GAUSS = 0.00235
+_NVRTC_RASTER_CHUNK = 0  # NVRTC 不使用分块；保留字段与配置结构兼容
+
+
+def _resolve_tune_pixels(image_width: Optional[int], image_height: Optional[int]):
+    """返回 (像素数, 显示标签, 是否为实际分辨率)。缺省按 1920×1080 参考估算。"""
+    w = int(image_width) if image_width is not None else 0
+    h = int(image_height) if image_height is not None else 0
+    if w > 0 and h > 0:
+        return float(w) * float(h), f"{w}x{h}", True
+    return (float(_NVRTC_REF_WIDTH * _NVRTC_REF_HEIGHT),
+            f"{_NVRTC_REF_WIDTH}x{_NVRTC_REF_HEIGHT}（参考）", False)
+
+
 def _tune_for_nvrtc(vram_gb: float, image_width: Optional[int] = None,
                     image_height: Optional[int] = None):
     """按可用显存与帧分辨率推导 NVRTC 配置，同时受单步与稠密化峰值约束。"""
@@ -225,7 +123,7 @@ def _tune_for_nvrtc(vram_gb: float, image_width: Optional[int] = None,
     cap_dens = (dens_budget - _NVRTC_DENSIFY_FIXED_MIB) / _NVRTC_DENSIFY_MIB_PER_GAUSS
     cap_raw = min(cap_step, cap_dens)
     limiter = "单步" if cap_step <= cap_dens else "稠密化"
-    cap = int(cap_raw)
+    cap = int(math.ceil(cap_raw / _NVRTC_CAP_STEP)) * _NVRTC_CAP_STEP
     clamp_note = ""
     if cap < _NVRTC_MIN_GAUSSIANS:
         cap = _NVRTC_MIN_GAUSSIANS
@@ -233,9 +131,8 @@ def _tune_for_nvrtc(vram_gb: float, image_width: Optional[int] = None,
     elif cap > _NVRTC_MAX_GAUSSIANS:
         cap = _NVRTC_MAX_GAUSSIANS
         clamp_note = f"上限 {_NVRTC_MAX_GAUSSIANS}"
-    legacy = _tune_for_gpu(vram_gb)
     cfg = RenderConfig(
-        raster_chunk=legacy.raster_chunk,
+        raster_chunk=_NVRTC_RASTER_CHUNK,
         radius_max=_NVRTC_RADIUS_MAX,
         max_gaussians=cap,
         source="cuda-nvrtc",
@@ -256,359 +153,71 @@ def _tune_for_nvrtc(vram_gb: float, image_width: Optional[int] = None,
     return cfg, info
 
 
+def preflight(device: Optional[str] = None, device_index: int = 0) -> Tuple[bool, str]:
+    """NVRTC 逐瓦片后端可用性预检（不编译 CUBIN），返回 (可用, 原因)。"""
+    if device is not None and str(device) not in ("auto", "cuda") and not str(device).startswith("cuda"):
+        return False, "非 CUDA 设备"
+    return _tile_nvrtc_preflight(_resolve_tune_device_index(device, device_index))
+
+
 def auto_tune_config(device: Optional[str] = None,
                      vram_gb: Optional[float] = None,
-                     ram_gb: Optional[float] = None,
                      device_index: int = 0,
                      image_width: Optional[int] = None,
                      image_height: Optional[int] = None) -> RenderConfig:
-    """按训练设备、可用显存与帧分辨率自动推导渲染配置。"""
-    if device is None or device == "auto":
-        use_cuda = torch.cuda.is_available()
-    else:
-        use_cuda = str(device).startswith("cuda") and torch.cuda.is_available()
-
-    if use_cuda:
-        dev_idx = _resolve_tune_device_index(device, device_index)
-        nvrtc_ok, nvrtc_reason = _tile_nvrtc_preflight(dev_idx)
-        if vram_gb is None:
-            vram_gb = _detect_gpu_available_memory_gb(dev_idx)
-        if nvrtc_ok and vram_gb and vram_gb > 0:
-            cfg, info = _tune_for_nvrtc(vram_gb, image_width, image_height)
-            logger.info(
-                "[AutoTune] 设备=%s 可用显存 %.1fGB 帧 %s → NVRTC: "
-                "raster_chunk=%d radius_max=%d max_span=%d max_gaussians=%d "
-                "(固定开销约 %.0fMiB，%s约束%s)",
-                device or "cuda", cfg.hardware_gb, info["pixels_label"],
-                cfg.raster_chunk, cfg.radius_max, cfg.max_span, cfg.max_gaussians,
-                info["step_fixed_mib"], info["limiter"],
-                f"，按{info['clamp_note']}钳制" if info["clamp_note"] else "",
-            )
-            if not info["pixels_actual"]:
-                logger.info("[AutoTune] 未指定帧分辨率，按 %s 估算；训练时将按实际帧尺寸重算。",
-                            info["pixels_label"])
-            if info["raw_cap"] < _NVRTC_MIN_GAUSSIANS:
-                logger.warning(
-                    "[AutoTune] 帧 %s 固定显存开销约 %.0fMiB 已接近/超过预算，"
-                    "高斯上限取最小值 %d；建议降低 --scale 或减小分辨率。",
-                    info["pixels_label"], info["step_fixed_mib"], _NVRTC_MIN_GAUSSIANS,
-                )
-            return cfg
-        if vram_gb and vram_gb > 0:
-            cfg = _tune_for_gpu(vram_gb)
-            logger.info(
-                "[AutoTune] 设备=%s 可用显存 %.1fGB → PyTorch 回退档位%s: "
-                "raster_chunk=%d radius_max=%d max_span=%d max_gaussians=%d",
-                device or "cuda", cfg.hardware_gb,
-                f"（NVRTC 不可用：{nvrtc_reason}）" if nvrtc_reason else "",
-                cfg.raster_chunk, cfg.radius_max, cfg.max_span, cfg.max_gaussians,
-            )
-            return cfg
-        logger.warning("[AutoTune] 指定 CUDA 但探测不到显存，回落为 fallback。")
-        cfg = RenderConfig(32, 3, 50_000, "fallback", 0.0)
-        logger.warning(
-            "[AutoTune] fallback → raster_chunk=%d radius_max=%d "
-            "max_span=%d max_gaussians=%d",
-            cfg.raster_chunk, cfg.radius_max, cfg.max_span, cfg.max_gaussians,
-        )
-        return cfg
-
-    if ram_gb is None:
-        ram_gb = _detect_system_memory_gb()
-    if ram_gb and ram_gb > 0:
-        cfg = _tune_for_cpu(ram_gb)
-        logger.info(
-            "[AutoTune] 设备=%s 系统内存 %.1fGB → "
-            "raster_chunk=%d radius_max=%d max_span=%d max_gaussians=%d",
-            device or "cpu", cfg.hardware_gb,
-            cfg.raster_chunk, cfg.radius_max, cfg.max_span, cfg.max_gaussians,
-        )
-        return cfg
-
-    cfg = RenderConfig(32, 3, 50_000, "fallback", 0.0)
-    logger.warning(
-        "[AutoTune] 无法探测系统内存，使用保守默认 → "
-        "raster_chunk=%d radius_max=%d max_span=%d max_gaussians=%d",
-        cfg.raster_chunk, cfg.radius_max, cfg.max_span, cfg.max_gaussians,
+    """按 NVRTC 显存预算模型推导配置；仅用于已通过 preflight 的 CUDA 设备。"""
+    if device is not None and str(device) not in ("auto", "cuda") and not str(device).startswith("cuda"):
+        raise RuntimeError(f"NVRTC 需要 CUDA 设备，当前为 {device!r}")
+    ok, reason = preflight(device, device_index)
+    if not ok:
+        raise RuntimeError(f"NVRTC 不可用：{reason}")
+    dev_idx = _resolve_tune_device_index(device, device_index)
+    if vram_gb is None:
+        vram_gb = _detect_gpu_available_memory_gb(dev_idx)
+    if not vram_gb or vram_gb <= 0:
+        raise RuntimeError("无法探测 CUDA 可用显存")
+    cfg, info = _tune_for_nvrtc(vram_gb, image_width, image_height)
+    logger.info(
+        "[AutoTune] 设备=%s 可用显存 %.1fGB 帧 %s → NVRTC: "
+        "radius_max=%d max_span=%d max_gaussians=%d "
+        "(固定开销约 %.0fMiB，%s约束%s)",
+        device or "cuda", cfg.hardware_gb, info["pixels_label"],
+        cfg.radius_max, cfg.max_span, cfg.max_gaussians,
+        info["step_fixed_mib"], info["limiter"],
+        f"，按{info['clamp_note']}钳制" if info["clamp_note"] else "",
     )
+    if not info["pixels_actual"]:
+        logger.info("[AutoTune] 未指定帧分辨率，按 %s 估算；训练时将按实际帧尺寸重算。",
+                    info["pixels_label"])
+    if info["raw_cap"] < _NVRTC_MIN_GAUSSIANS:
+        logger.warning(
+            "[AutoTune] 帧 %s 固定显存开销约 %.0fMiB 已接近/超过预算，"
+            "高斯上限取最小值 %d；建议降低 --scale 或减小分辨率。",
+            info["pixels_label"], info["step_fixed_mib"], _NVRTC_MIN_GAUSSIANS,
+        )
     return cfg
-
-
-# ---------- 帧加载 ----------
-def _load_frame_from_path(path: str) -> np.ndarray:
-    import cv2
-    img = cv2.imread(path, cv2.IMREAD_COLOR)
-    if img is None:
-        raise FileNotFoundError(f"Cannot read frame: {path}")
-    return cv2.cvtColor(img, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-
-
-def _load_frame_raw(path: str) -> np.ndarray:
-    """读为 uint8 RGB，占用内存为 float32 的 1/4。"""
-    import cv2
-    img = cv2.imread(path, cv2.IMREAD_COLOR)
-    if img is None:
-        raise FileNotFoundError(f"Cannot read frame: {path}")
-    return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-
-
-class LazyFrames:
-    """帧容器：预载 uint8，按需转 float32。
-
-    LRU 缓存同样以 uint8 存储，避免调用方按 uint8 估算内存、
-    实际缓存 float32 造成 4 倍超支。
-    """
-
-    def __init__(self, sources: List[Union[str, np.ndarray]], preload: bool = True,
-                 cache_size: int = 0):
-        self._sources = sources
-        self._cache_size = max(0, cache_size)
-        self._cache: OrderedDict = OrderedDict()  # src -> uint8 ndarray
-        self._raw: Optional[List[Optional[np.ndarray]]] = None
-        self._hits = 0
-        self._misses = 0
-        if preload:
-            raw_list: List[Optional[np.ndarray]] = [None] * len(sources)
-            for i, src in enumerate(sources):
-                raw_list[i] = _load_frame_raw(src) if isinstance(src, str) else src
-            self._raw = raw_list
-
-    def __len__(self):
-        return len(self._sources)
-
-    def __iter__(self):
-        for idx in range(len(self._sources)):
-            yield self.__getitem__(idx)
-
-    def __getitem__(self, idx):
-        n = len(self._sources)
-        if isinstance(idx, slice):
-            return [self.__getitem__(i) for i in range(*idx.indices(n))]
-        if idx < 0:
-            idx += n
-        if idx < 0 or idx >= n:
-            raise IndexError(f"Frame index {idx} out of range [0, {n-1}]")
-        src = self._sources[idx]
-        if not isinstance(src, str):
-            return src
-
-        if self._cache_size > 0:
-            cached = self._cache.get(src)
-            if cached is not None:
-                self._hits += 1
-                self._cache.move_to_end(src)
-                return cached.astype(np.float32) / 255.0
-            self._misses += 1
-            raw = self._load_raw(src, idx)
-            self._cache[src] = raw
-            if len(self._cache) > self._cache_size:
-                self._cache.popitem(last=False)
-            return raw.astype(np.float32) / 255.0
-
-        return self._convert(src, idx)
-
-    def _load_raw(self, src: str, idx: int) -> np.ndarray:
-        """优先从预载 _raw 取 uint8；缺失时读盘。"""
-        if self._raw is not None:
-            raw = self._raw[idx]
-            if raw is not None:
-                return raw
-        return _load_frame_raw(src)
-
-    def _convert(self, src: str, idx: int) -> np.ndarray:
-        raw_frame = self._raw[idx] if self._raw is not None else None
-        if raw_frame is not None:
-            return raw_frame.astype(np.float32) / 255.0
-        return _load_frame_from_path(src)
-
-    def preload(self) -> None:
-        if self._raw is None:
-            self._raw = [None] * len(self._sources)
-        for i, src in enumerate(self._sources):
-            if isinstance(src, str) and self._raw[i] is None:
-                self._raw[i] = _load_frame_raw(src)
-            elif not isinstance(src, str):
-                self._raw[i] = src
-
-    def clear_cache(self) -> None:
-        self._cache.clear()
-
-    def cache_stats(self) -> Dict[str, int]:
-        return {"hits": self._hits, "misses": self._misses}
-
-    @property
-    def preloaded(self) -> bool:
-        return self._raw is not None
-
-
-# ---------- 四元数工具 ----------
-def quat_to_rot(q: torch.Tensor) -> torch.Tensor:
-    q = F.normalize(q, dim=-1, p=2)
-    w, x, y, z = q.unbind(dim=-1)
-    R = torch.zeros((*q.shape[:-1], 3, 3), dtype=q.dtype, device=q.device)
-    R[..., 0, 0] = 1 - 2 * (y ** 2 + z ** 2)
-    R[..., 0, 1] = 2 * (x * y - w * z)
-    R[..., 0, 2] = 2 * (x * z + w * y)
-    R[..., 1, 0] = 2 * (x * y + w * z)
-    R[..., 1, 1] = 1 - 2 * (x ** 2 + z ** 2)
-    R[..., 1, 2] = 2 * (y * z - w * x)
-    R[..., 2, 0] = 2 * (x * z - w * y)
-    R[..., 2, 1] = 2 * (y * z + w * x)
-    R[..., 2, 2] = 1 - 2 * (x ** 2 + y ** 2)
-    return R
-
-
-def build_covariance(log_scales: torch.Tensor, rotations: torch.Tensor) -> torch.Tensor:
-    s = torch.exp(log_scales)
-    R = quat_to_rot(rotations)
-    # Σ = R diag(s)² Rᵀ，等价于把尺度缩放到 R 的列上
-    M = R * s.unsqueeze(1)
-    return M @ M.transpose(1, 2)
-
-
-# ---------- 球谐求值 ----------
-def eval_sh(deg: int, sh_coeffs: torch.Tensor, dirs: torch.Tensor) -> torch.Tensor:
-    """对方向 dirs 求值球谐，返回 [N, 3] 颜色。"""
-    dirs = F.normalize(dirs, dim=-1)
-    if deg == 0:
-        return torch.clamp(sh_coeffs[:, 0] * 0.28209479177387814 + 0.5, 0.0, 1.0)
-
-    N = sh_coeffs.shape[0]
-    device = sh_coeffs.device
-    dtype = sh_coeffs.dtype
-    x, y, z = dirs[..., 0], dirs[..., 1], dirs[..., 2]
-
-    sh0 = torch.ones(N, 1, device=device, dtype=dtype) * 0.28209479177387814
-    sh1 = torch.stack([
-        0.4886025119029199 * y,
-        0.4886025119029199 * z,
-        0.4886025119029199 * x
-    ], dim=1)
-    sh2 = torch.stack([
-        1.0925484305920792 * x * y,
-        1.0925484305920792 * y * z,
-        0.9461746957575601 * z * z - 0.31539156525252005,
-        1.0925484305920792 * x * z,
-        0.5462742152960396 * (x * x - y * y)
-    ], dim=1)
-    sh3 = torch.stack([
-        0.5900435899266435 * y * (3 * x * x - y * y),
-        2.890611442640554 * x * y * z,
-        0.4570457994644658 * y * (5 * z * z - 1),
-        0.3731763325901154 * z * (5 * z * z - 3),
-        0.4570457994644658 * x * (5 * z * z - 1),
-        1.445305721320277 * z * (x * x - y * y),
-        0.5900435899266435 * x * (x * x - 3 * y * y)
-    ], dim=1)
-
-    basis = torch.cat([sh0, sh1, sh2, sh3][:deg + 1], dim=1)
-    color = torch.einsum('nc, ncd -> nd', basis, sh_coeffs[:, :basis.shape[1], :])
-    return torch.clamp(color + 0.5, 0.0, 1.0)
-
-
-# ---------- 高斯表示 ----------
-@dataclass
-class Gaussian3D:
-    positions: torch.Tensor = field(default_factory=lambda: torch.empty(0, 3))
-    log_scales: torch.Tensor = field(default_factory=lambda: torch.empty(0, 3))
-    opacities_raw: torch.Tensor = field(default_factory=lambda: torch.empty(0))
-    rotations: torch.Tensor = field(default_factory=lambda: torch.empty(0, 4))
-    sh_coeffs: torch.Tensor = field(default_factory=lambda: torch.empty(0, 16, 3))
-
-    @property
-    def num_gaussians(self) -> int:
-        return self.positions.shape[0]
-
-    @property
-    def opacities(self) -> torch.Tensor:
-        return torch.sigmoid(self.opacities_raw)
-
-    @property
-    def cov3d(self) -> torch.Tensor:
-        return build_covariance(self.log_scales, self.rotations)
-
-    def export_ply_dict(self) -> Dict[str, np.ndarray]:
-        return {
-            "positions": self.positions.detach().cpu().numpy(),
-            "scales": self.log_scales.detach().cpu().numpy(),
-            "opacities": self.opacities_raw.detach().cpu().numpy(),
-            "rotations": self.rotations.detach().cpu().numpy(),
-            "sh_coeffs": self.sh_coeffs.detach().cpu().numpy(),
-        }
-
-    def initialize_from_dict(self, data: Dict[str, np.ndarray], device: str = "cpu") -> "Gaussian3D":
-        device = torch.device(device)
-        self.positions = torch.from_numpy(data["positions"]).float().to(device).clone()
-        scales_np = data["scales"]
-        if scales_np.ndim == 1 or scales_np.shape[1] == 1:
-            scales_3 = np.repeat(scales_np, 3, axis=1) if scales_np.ndim == 2 else np.stack([scales_np] * 3, axis=1)
-            scales_3 = scales_3 * (1.0 + 0.01 * np.random.randn(*scales_3.shape))
-        else:
-            scales_3 = scales_np
-        self.log_scales = torch.from_numpy(np.log(np.maximum(scales_3, 1e-6))).float().to(device).clone()
-        ops_np = np.clip(data.get("opacities", np.zeros(self.positions.shape[0])), 1e-6, 1.0 - 1e-6)
-        self.opacities_raw = torch.logit(torch.from_numpy(ops_np)).float().to(device).clone()
-        self.rotations = torch.from_numpy(data["rotations"]).float().to(device).clone()
-        sh_in = torch.from_numpy(data["sh_coeffs"]).float().to(device)
-        if sh_in.shape[1] < 16:
-            pad = torch.zeros(sh_in.shape[0], 16 - sh_in.shape[1], 3, device=device)
-            sh_in = torch.cat([sh_in, pad], dim=1)
-        self.sh_coeffs = sh_in.clone()
-        for t in [self.positions, self.log_scales, self.opacities_raw,
-                  self.rotations, self.sh_coeffs]:
-            t.requires_grad_(True)
-        return self
-
-
-def densify_initial_gaussians(gaussians: Gaussian3D, expansion_factor: int = 8, noise_scale: float = 0.02):
-    """对初始稀疏高斯做复制加噪（全向量化）。"""
-    n = gaussians.num_gaussians
-    if n == 0:
-        return
-    device = gaussians.positions.device
-    dtype = gaussians.positions.dtype
-    S = gaussians.sh_coeffs.shape[1]
-
-    idx = torch.arange(n, device=device).repeat_interleave(expansion_factor)
-    m = n * expansion_factor
-
-    new_pos = gaussians.positions.detach()[idx] + \
-        torch.randn(m, 3, device=device, dtype=dtype) * noise_scale
-    new_log_scales = gaussians.log_scales.detach()[idx] + math.log(0.8)
-    new_opa = gaussians.opacities_raw.detach()[idx] + \
-        torch.randn(m, device=device, dtype=dtype) * 0.1
-    new_rot = gaussians.rotations.detach()[idx] + \
-        torch.randn(m, 4, device=device, dtype=dtype) * 0.01
-    new_sh = gaussians.sh_coeffs.detach()[idx] + \
-        torch.randn(m, S, 3, device=device, dtype=dtype) * 0.01
-
-    gaussians.positions = new_pos.requires_grad_(True)
-    gaussians.log_scales = new_log_scales.requires_grad_(True)
-    gaussians.opacities_raw = new_opa.requires_grad_(True)
-    gaussians.rotations = new_rot.requires_grad_(True)
-    gaussians.sh_coeffs = new_sh.requires_grad_(True)
 
 
 # ---------- NVRTC 逐瓦片光栅化后端 ----------
 #
-# 直接 ctypes 调用 PyTorch 自带的 NVRTC 把 `gs_tile_raster.cu` 中的完整 CUDA 源编译为单个 CUBIN，
+# 直接 ctypes 调用 PyTorch 自带的 NVRTC 把 `tile_rasterizer_kernel.cu` 中的完整 CUDA 源编译为单个 CUBIN，
 # 再通过 CUDA Driver API (cuModuleLoadData + cuLaunchKernel) 加载/启动。
 # 前向：preprocess -> tile_fill -> argsort -> render_fwd
 # 反向：render_bwd -> preprocess_bwd
-# 纯 PyTorch 逐像素实现保留为 _forward_pytorch 回退路径。
+# 纯 PyTorch 逐像素实现位于 pytorch_pixel_rasterizer.py，作为回退路径。
 
 _TILE_SIZE = 16
 _TILE_BATCH = 256
 _TILE_KERNEL_NAMES = (
-    "gs_tile_preprocess",
-    "gs_tile_fill",
-    "gs_tile_render_fwd",
-    "gs_tile_render_bwd",
-    "gs_tile_preprocess_bwd",
+    "tile_preprocess",
+    "tile_fill",
+    "tile_render_fwd",
+    "tile_render_bwd",
+    "tile_preprocess_bwd",
 )
 
 _TILE_CUDA_SRC_PATH = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "gs_tile_raster.cu")
+    os.path.dirname(os.path.abspath(__file__)), "tile_rasterizer_kernel.cu")
 
 
 def _load_tile_cuda_src() -> str:
@@ -687,12 +296,12 @@ def _tile_cache_root() -> str:
     env_root = os.environ.get("GAUSSIAN_NVRTC_CACHE_DIR")
     if env_root:
         return os.path.abspath(os.path.expanduser(env_root))
-    # 默认缓存根为项目目录（gaussian.py 所在目录），实际 CUBIN 写入其下 gs_tile_raster/。
+    # 默认缓存根为项目目录（nvrtc_tile_rasterizer.py 所在目录），实际 CUBIN 写入其下 nvrtc_compiled_tile_rasterizer/。
     return os.path.dirname(os.path.abspath(__file__))
 
 
 def _tile_cache_dir() -> str:
-    return os.path.join(_tile_cache_root(), "gs_tile_raster")
+    return os.path.join(_tile_cache_root(), "nvrtc_compiled_tile_rasterizer")
 
 
 def _tile_load_nvrtc_lib():
@@ -851,7 +460,7 @@ class _TileNvrtc:
         src_b = source.encode("utf-8")
         prog = ctypes.c_void_p()
         rc = self.lib.nvrtcCreateProgram(
-            ctypes.byref(prog), src_b, b"gs_tile_raster.cu", 0, None, None)
+            ctypes.byref(prog), src_b, b"tile_rasterizer_kernel.cu", 0, None, None)
         if rc != 0:
             raise _TileNvrtcError(
                 f"nvrtcCreateProgram 失败: {self._result_name(rc)} ({rc})")
@@ -1264,7 +873,7 @@ def _tile_forward_impl(ctx, mod: _TileModule, positions, cov3d, opacities,
     total_valid = torch.zeros(1, dtype=torch.int32, device=dev)
 
     mod.launch(
-        "gs_tile_preprocess",
+        "tile_preprocess",
         ((N + _TILE_BATCH - 1) // _TILE_BATCH, 1, 1),
         (_TILE_BATCH, 1, 1),
         [
@@ -1310,7 +919,7 @@ def _tile_forward_impl(ctx, mod: _TileModule, positions, cov3d, opacities,
     keys = torch.empty(total_entries, dtype=torch.int64, device=dev)
     unsorted_idx = torch.empty(total_entries, dtype=torch.int32, device=dev)
     mod.launch(
-        "gs_tile_fill",
+        "tile_fill",
         ((N + _TILE_BATCH - 1) // _TILE_BATCH, 1, 1),
         (_TILE_BATCH, 1, 1),
         [bbox, flags, depth, offsets, cursor, unsorted_idx, keys, N, tiles_x],
@@ -1324,7 +933,7 @@ def _tile_forward_impl(ctx, mod: _TileModule, positions, cov3d, opacities,
     out_alpha = torch.empty((H, W), dtype=torch.float32, device=dev)
     out_logT = torch.empty((H, W), dtype=torch.float32, device=dev)
     mod.launch(
-        "gs_tile_render_fwd",
+        "tile_render_fwd",
         (num_tiles, 1, 1),
         (_TILE_BATCH, 1, 1),
         [
@@ -1418,7 +1027,7 @@ class _TileRasterFn(torch.autograd.Function):
             g_proj = torch.zeros((N, 9), dtype=torch.float32, device=dev)
             g_bg = torch.zeros((3,), dtype=torch.float32, device=dev)
             mod.launch(
-                "gs_tile_render_bwd",
+                "tile_render_bwd",
                 (num_tiles, 1, 1),
                 (_TILE_BATCH, 1, 1),
                 [
@@ -1437,7 +1046,7 @@ class _TileRasterFn(torch.autograd.Function):
             d_view = torch.zeros_like(view_matrix)
             d_K = torch.zeros_like(K)
             mod.launch(
-                "gs_tile_preprocess_bwd",
+                "tile_preprocess_bwd",
                 ((N + _TILE_BATCH - 1) // _TILE_BATCH, 1, 1),
                 (_TILE_BATCH, 1, 1),
                 [
@@ -1456,54 +1065,27 @@ class _TileRasterFn(torch.autograd.Function):
 
 
 # ---------- 可微光栅化器 ----------
-class DifferentiableRasterizer(nn.Module):
-    """默认 NVRTC 逐瓦片 splatting（16×16 瓦片），异常时回退纯 PyTorch 逐像素实现。"""
+class NvrtcTileRasterizer(nn.Module):
+    """NVRTC 逐瓦片 splatting（16×16 瓦片）；不可用或输入不适用时抛出异常，由调用方决定回退。"""
 
     def __init__(self, image_width: int, image_height: int,
-                 raster_chunk: int, radius_max: int,
-                 backend: Optional[str] = None):
+                 raster_chunk: int, radius_max: int):
         super().__init__()
         self.image_width = image_width
         self.image_height = image_height
         self.raster_chunk = int(raster_chunk)
         self.radius_max = int(radius_max)
         self.max_span = 2 * self.radius_max + 1
-        self._arange_cache: Optional[tuple] = None
-        raw_backend = backend if backend is not None else os.environ.get(
-            "GAUSSIAN_RASTER_BACKEND", "auto")
-        mode = str(raw_backend).strip().lower()
-        if mode not in ("auto", "nvrtc", "pytorch"):
-            logger.warning("未知光栅化后端 %r，改用 auto。", raw_backend)
-            mode = "auto"
-        self.backend = mode
-        self._nvrtc_disabled = False
 
     @classmethod
     def from_config(cls, image_width: int, image_height: int,
-                    config: RenderConfig) -> "DifferentiableRasterizer":
+                    config) -> "NvrtcTileRasterizer":
         return cls(image_width, image_height,
                    raster_chunk=config.raster_chunk,
                    radius_max=config.radius_max)
 
-    def _get_aranges(self, device, dtype):
-        cache = self._arange_cache
-        if cache is None or cache[0].device != device or cache[0].dtype != dtype:
-            cache = (torch.arange(self.max_span, device=device, dtype=dtype),
-                     torch.arange(self.max_span, device=device, dtype=dtype))
-            self._arange_cache = cache
-        return cache
-
-    def _zero_output(self, positions, opacities, H, W):
-        """N=0 或无有效高斯时的零输出，保持计算图连接。"""
-        link = (positions.sum() if positions.numel() > 0 else opacities.sum()) * 0.0
-        zero = link.view(1, 1, 1).expand(H, W, 3)
-        alpha = link.view(1, 1).expand(H, W)
-        return zero, alpha
-
     def _nvrtc_backend_applicable(self, positions, cov3d, opacities, sh_coeffs,
                                   view_matrix, K, background, sh_degree) -> bool:
-        if self.backend == "pytorch" or self._nvrtc_disabled:
-            return False
         if not isinstance(sh_degree, int) or sh_degree < 0 or sh_degree > 3:
             return False
         if positions.ndim != 2 or positions.shape[1] != 3:
@@ -1536,256 +1118,157 @@ class DifferentiableRasterizer(nn.Module):
             return False
         return True
 
-    def _clamp_pytorch_radius(self) -> None:
-        if self.radius_max > _PYTORCH_FALLBACK_RADIUS_MAX:
-            self.radius_max = _PYTORCH_FALLBACK_RADIUS_MAX
-            self.max_span = 2 * self.radius_max + 1
-            self._arange_cache = None
-
     def forward(self, positions, cov3d, opacities, sh_coeffs, view_matrix, K,
                 background, sh_degree=3):
-        if self._nvrtc_backend_applicable(
+        if not self._nvrtc_backend_applicable(
                 positions, cov3d, opacities, sh_coeffs, view_matrix, K,
                 background, sh_degree):
-            try:
-                return _TileRasterFn.apply(
-                    positions, cov3d, opacities, sh_coeffs, view_matrix, K,
-                    background, int(sh_degree), self.radius_max,
-                    self.image_width, self.image_height)
-            except torch.cuda.OutOfMemoryError:
-                raise
-            except Exception as exc:
-                self._nvrtc_disabled = True
-                self._clamp_pytorch_radius()
-                logger.warning(
-                    "NVRTC 逐瓦片后端不可用或执行失败，已禁用并回退纯 PyTorch 光栅化器"
-                    "（radius_max 降为 %d）: %s",
-                    self.radius_max, exc)
-        elif self.radius_max > 5 and self.image_width > 0 and self.image_height > 0:
-            # 强制/退化走 PyTorch（含 CPU / 非适用输入 / 输入不连续等）时钳到保守半径
-            try:
-                has_gauss = len(positions) > 0
-            except Exception:
-                has_gauss = True
-            if has_gauss:
-                self._clamp_pytorch_radius()
-        return self._forward_pytorch(
-            positions, cov3d, opacities, sh_coeffs, view_matrix, K, background,
-            sh_degree=sh_degree)
+            raise RuntimeError("NVRTC 逐瓦片后端不适用当前输入（需要 CUDA float32 连续张量等）")
+        return _TileRasterFn.apply(
+            positions, cov3d, opacities, sh_coeffs, view_matrix, K,
+            background, int(sh_degree), self.radius_max,
+            self.image_width, self.image_height)
 
-    def _forward_pytorch(self, positions, cov3d, opacities, sh_coeffs, view_matrix, K,
-                         background, sh_degree=3):
-        N = positions.shape[0]
-        H, W = self.image_height, self.image_width
-        max_span = self.max_span
-        chunk = self.raster_chunk
-        radius_max = self.radius_max
 
-        if N == 0:
-            return self._zero_output(positions, opacities, H, W)
+Rasterizer = NvrtcTileRasterizer
 
-        R_cam = view_matrix[:3, :3]
-        t_cam = view_matrix[:3, 3]
-        cam_positions = positions @ R_cam.T + t_cam
-        cam_cov = R_cam @ cov3d @ R_cam.T
-        center_world = -R_cam.T @ t_cam
 
-        fx = K[0, 0]; fy = K[1, 1]; cx = K[0, 2]; cy = K[1, 2]
-        z = cam_positions[:, 2].clamp(min=0.01)
-        x_c = cam_positions[:, 0]; y_c = cam_positions[:, 1]
-        u = fx * (x_c / z) + cx
-        v = fy * (y_c / z) + cy
+def make_rasterizer(image_width: int, image_height: int, config) -> NvrtcTileRasterizer:
+    return NvrtcTileRasterizer.from_config(image_width, image_height, config)
 
-        # 2D 协方差（保留梯度）
-        B = torch.zeros(N, 2, 3, dtype=cov3d.dtype, device=cov3d.device)
-        B[:, 0, 0] = fx / z
-        B[:, 0, 2] = -fx * x_c / (z * z)
-        B[:, 1, 1] = fy / z
-        B[:, 1, 2] = -fy * y_c / (z * z)
-        cov2d = (B @ cam_cov) @ B.transpose(1, 2)
 
-        # tile 半径与有效性：仅用于索引，不需梯度
-        with torch.no_grad():
-            a = cov2d[:, 0, 0].detach()
-            c = cov2d[:, 1, 1].detach()
-            b = cov2d[:, 0, 1].detach()
-            det = a * c - b * b
-            trace = a + c
-            disc = torch.clamp(trace ** 2 - 4 * det, min=1e-8)
-            sigma = torch.sqrt(0.5 * (trace + torch.sqrt(disc)) + 1e-6)
-            radius = (sigma * 3.0).ceil().int().clamp(max=radius_max)
-            valid = (z.detach() > 0.01) & (radius > 0) & (radius < 1000)
+# ---------- 训练核心（NVRTC 后端自持，后续可直接替换为 CUDA C++ 实现） ----------
 
-        u_v = u[valid]; v_v = v[valid]; r_v = radius[valid]
-        cov2d_v = cov2d[valid]
-        op_v = opacities[valid]
-        depth_v = cam_positions[valid][:, 2]
-        if u_v.shape[0] == 0:
-            return self._zero_output(positions, opacities, H, W)
+# ---------- 训练超参数 ----------
+LR_POSITIONS = 1.6e-4
+LR_LOG_SCALES = 5.0e-3
+LR_OPACITIES = 5.0e-2
+LR_ROTATIONS = 1.0e-3
+LR_SH = 2.5e-3
+LR_FOCAL = 1.0e-5
 
-        with torch.no_grad():
-            order = torch.argsort(depth_v)
+DENSIFY_EVERY = 100
+PRUNE_EVERY = 1000
+GRAD_THRESH_BASE = 0.0002
+SCALE_THRESH = 0.01
+MIN_OPACITY = 0.005
+SH_WARMUP_STEPS = 200
+SSIM_WARMUP_STEPS = 500
+SSIM_WEIGHT_MAX = 0.2
+GRAD_CLIP_NORM = 10.0
+LOSS_THRESHOLD = 1.0
+CHECKPOINT_INTERVAL_STEPS = 500
+LR_DECAY_STEPS = 1000
+LR_DECAY_GAMMA = 0.998
+USE_LR_SCHEDULE = True
 
-        u_s = u_v[order]; v_s = v_v[order]; r_s = r_v[order]
-        cov2d_s = cov2d_v[order]; opa_s = op_v[order]
 
-        dirs = F.normalize(positions[valid][order] - center_world, dim=-1)
-        colors = eval_sh(sh_degree, sh_coeffs[valid][order], dirs)
+# ---------- 四元数工具 ----------
+def quat_to_rot(q: torch.Tensor) -> torch.Tensor:
+    q = F.normalize(q, dim=-1, p=2)
+    w, x, y, z = q.unbind(dim=-1)
+    R = torch.zeros((*q.shape[:-1], 3, 3), dtype=q.dtype, device=q.device)
+    R[..., 0, 0] = 1 - 2 * (y ** 2 + z ** 2)
+    R[..., 0, 1] = 2 * (x * y - w * z)
+    R[..., 0, 2] = 2 * (x * z + w * y)
+    R[..., 1, 0] = 2 * (x * y + w * z)
+    R[..., 1, 1] = 1 - 2 * (x ** 2 + z ** 2)
+    R[..., 1, 2] = 2 * (y * z - w * x)
+    R[..., 2, 0] = 2 * (x * z - w * y)
+    R[..., 2, 1] = 2 * (y * z + w * x)
+    R[..., 2, 2] = 1 - 2 * (x ** 2 + y ** 2)
+    return R
 
-        # 零标量，仅用于保持计算图连接
-        link = positions.sum() * 0.0
 
-        mu_u = u_s; mu_v = v_s; rad = r_s
-        A = cov2d_s[:, 0, 0]; B_ = cov2d_s[:, 0, 1]; C = cov2d_s[:, 1, 1]
-        opa = opa_s; col = colors
+def build_covariance(log_scales: torch.Tensor, rotations: torch.Tensor) -> torch.Tensor:
+    s = torch.exp(log_scales)
+    R = quat_to_rot(rotations)
+    # Σ = R diag(s)² Rᵀ，等价于把尺度缩放到 R 的列上
+    M = R * s.unsqueeze(1)
+    return M @ M.transpose(1, 2)
 
-        with torch.no_grad():
-            y_min = (mu_v - rad).clamp(min=0).int()
-            y_max = (mu_v + rad + 1).clamp(max=H).int()
-            x_min = (mu_u - rad).clamp(min=0).int()
-            x_max = (mu_u + rad + 1).clamp(max=W).int()
-            valid_b = (y_min < y_max) & (x_min < x_max)
 
-        y_min_b = y_min[valid_b]; y_max_b = y_max[valid_b]
-        x_min_b = x_min[valid_b]; x_max_b = x_max[valid_b]
-        mu_u_b = mu_u[valid_b]; mu_v_b = mu_v[valid_b]
-        A_b = A[valid_b]; B_b = B_[valid_b]; C_b = C[valid_b]
-        opa_b = opa[valid_b]; col_b = col[valid_b]
-        batch_n = y_min_b.shape[0]
+# ---------- 高斯表示 ----------
+@dataclass
+class Gaussian3D:
+    positions: torch.Tensor = field(default_factory=lambda: torch.empty(0, 3))
+    log_scales: torch.Tensor = field(default_factory=lambda: torch.empty(0, 3))
+    opacities_raw: torch.Tensor = field(default_factory=lambda: torch.empty(0))
+    rotations: torch.Tensor = field(default_factory=lambda: torch.empty(0, 4))
+    sh_coeffs: torch.Tensor = field(default_factory=lambda: torch.empty(0, 16, 3))
 
-        if batch_n == 0:
-            zero_alpha = link.view(1, 1).expand(H, W)
-            zero_color = link.view(1, 1, 1).expand(H, W, 3)
-            return (zero_color + background.view(1, 1, 3) * (1.0 - zero_alpha.unsqueeze(-1)),
-                    zero_alpha)
+    @property
+    def num_gaussians(self) -> int:
+        return self.positions.shape[0]
 
-        det_inv = 1.0 / (A_b * C_b - B_b * B_b + 1e-6)
-        inv_A = det_inv * C_b; inv_B = -det_inv * B_b; inv_C = det_inv * A_b
+    @property
+    def opacities(self) -> torch.Tensor:
+        return torch.sigmoid(self.opacities_raw)
 
-        HpW = H * W
-        device = colors.device
-        acc = torch.zeros(HpW, 4, dtype=torch.float32, device=device)
+    @property
+    def cov3d(self) -> torch.Tensor:
+        return build_covariance(self.log_scales, self.rotations)
 
-        arange_h, arange_w = self._get_aranges(device, torch.float32)
+    def export_ply_dict(self) -> Dict[str, np.ndarray]:
+        return {
+            "positions": self.positions.detach().cpu().numpy(),
+            "scales": self.log_scales.detach().cpu().numpy(),
+            "opacities": self.opacities_raw.detach().cpu().numpy(),
+            "rotations": self.rotations.detach().cpu().numpy(),
+            "sh_coeffs": self.sh_coeffs.detach().cpu().numpy(),
+        }
 
-        n_chunks = (batch_n + chunk - 1) // chunk
+    def initialize_from_dict(self, data: Dict[str, np.ndarray], device: str = "cpu") -> "Gaussian3D":
+        device = torch.device(device)
+        self.positions = torch.from_numpy(data["positions"]).float().to(device).clone()
+        scales_np = data["scales"]
+        if scales_np.ndim == 1 or scales_np.shape[1] == 1:
+            scales_3 = np.repeat(scales_np, 3, axis=1) if scales_np.ndim == 2 else np.stack([scales_np] * 3, axis=1)
+            scales_3 = scales_3 * (1.0 + 0.01 * np.random.randn(*scales_3.shape))
+        else:
+            scales_3 = scales_np
+        self.log_scales = torch.from_numpy(np.log(np.maximum(scales_3, 1e-6))).float().to(device).clone()
+        ops_np = np.clip(data.get("opacities", np.zeros(self.positions.shape[0])), 1e-6, 1.0 - 1e-6)
+        self.opacities_raw = torch.logit(torch.from_numpy(ops_np)).float().to(device).clone()
+        self.rotations = torch.from_numpy(data["rotations"]).float().to(device).clone()
+        sh_in = torch.from_numpy(data["sh_coeffs"]).float().to(device)
+        if sh_in.shape[1] < 16:
+            pad = torch.zeros(sh_in.shape[0], 16 - sh_in.shape[1], 3, device=device)
+            sh_in = torch.cat([sh_in, pad], dim=1)
+        self.sh_coeffs = sh_in.clone()
+        for t in [self.positions, self.log_scales, self.opacities_raw,
+                  self.rotations, self.sh_coeffs]:
+            t.requires_grad_(True)
+        return self
 
-        # 先在 GPU 上按 chunk 求最大 span，再一次性 D2H 取回
-        pad_len = n_chunks * chunk - batch_n
-        with torch.no_grad():
-            sizes_h = (y_max_b - y_min_b).clamp(max=max_span)
-            sizes_w = (x_max_b - x_min_b).clamp(max=max_span)
-            if pad_len > 0:
-                sizes_h = F.pad(sizes_h, (0, pad_len))
-                sizes_w = F.pad(sizes_w, (0, pad_len))
-            meta = torch.stack([
-                sizes_h.view(n_chunks, chunk).amax(dim=1),
-                sizes_w.view(n_chunks, chunk).amax(dim=1),
-            ], dim=1).cpu().numpy()
-        h_list = meta[:, 0].tolist()
-        w_list = meta[:, 1].tolist()
 
-        for k in range(n_chunks):
-            start = k * chunk
-            end = min(start + chunk, batch_n)
-            n_chunk = end - start
-            max_h = h_list[k]
-            max_w = w_list[k]
-            if max_h == 0 or max_w == 0:
-                continue
+def densify_initial_gaussians(gaussians: Gaussian3D, expansion_factor: int = 8, noise_scale: float = 0.02):
+    """对初始稀疏高斯做复制加噪（全向量化）。"""
+    n = gaussians.num_gaussians
+    if n == 0:
+        return
+    device = gaussians.positions.device
+    dtype = gaussians.positions.dtype
+    S = gaussians.sh_coeffs.shape[1]
 
-            y_lo_c = y_min_b[start:end]; y_hi_c = y_max_b[start:end]
-            x_lo_c = x_min_b[start:end]; x_hi_c = x_max_b[start:end]
-            mu_u_c = mu_u_b[start:end]; mu_v_c = mu_v_b[start:end]
-            iA_c = inv_A[start:end]; iB_c = inv_B[start:end]; iC_c = inv_C[start:end]
-            opa_c = opa_b[start:end]; col_c = col_b[start:end]
+    idx = torch.arange(n, device=device).repeat_interleave(expansion_factor)
+    m = n * expansion_factor
 
-            # ---------- 阶段 1：索引、排序、分组（no_grad） ----------
-            with torch.no_grad():
-                gy = arange_h[:max_h].view(1, -1, 1)
-                gx = arange_w[:max_w].view(1, 1, -1)
-                gy_g = gy + y_lo_c.view(-1, 1, 1)
-                gx_g = gx + x_lo_c.view(-1, 1, 1)
+    new_pos = gaussians.positions.detach()[idx] + \
+        torch.randn(m, 3, device=device, dtype=dtype) * noise_scale
+    new_log_scales = gaussians.log_scales.detach()[idx] + math.log(0.8)
+    new_opa = gaussians.opacities_raw.detach()[idx] + \
+        torch.randn(m, device=device, dtype=dtype) * 0.1
+    new_rot = gaussians.rotations.detach()[idx] + \
+        torch.randn(m, 4, device=device, dtype=dtype) * 0.01
+    new_sh = gaussians.sh_coeffs.detach()[idx] + \
+        torch.randn(m, S, 3, device=device, dtype=dtype) * 0.01
 
-                y_valid = (gy_g >= y_lo_c.view(-1, 1, 1)) & (gy_g < y_hi_c.view(-1, 1, 1))
-                x_valid = (gx_g >= x_lo_c.view(-1, 1, 1)) & (gx_g < x_hi_c.view(-1, 1, 1))
-                valid_mask = y_valid & x_valid
-
-                g_idx, y_idx, x_idx = torch.nonzero(valid_mask, as_tuple=True)
-                if g_idx.shape[0] == 0:
-                    continue
-                y_abs = y_lo_c[g_idx] + y_idx
-                x_abs = x_lo_c[g_idx] + x_idx
-                y_coord = y_abs.float()
-                x_coord = x_abs.float()
-                pix = y_abs * W + x_abs
-
-                # (H*W)*(n_chunk+1) 不溢出 int32 时用 int32 键（基数排序更快），
-                # 高分辨率（如 4K）自动回退 int64
-                key_scale = n_chunk + 1
-                if HpW * key_scale < 2 ** 31 - 1:
-                    pix_key = (pix * key_scale + g_idx).to(torch.int32)
-                    pix_key_sorted, sort_idx = torch.sort(pix_key)
-                    pix_sorted = (pix_key_sorted // key_scale).to(torch.int64)
-                else:
-                    pix_key = pix * key_scale + g_idx
-                    pix_key_sorted, sort_idx = torch.sort(pix_key)
-                    pix_sorted = pix_key_sorted // key_scale
-
-                gauss_sorted = g_idx[sort_idx]
-                y_coord_s = y_coord[sort_idx]
-                x_coord_s = x_coord[sort_idx]
-
-                # searchsorted 单 kernel 找出每个分组的起始位置
-                group_start_pos = torch.searchsorted(
-                    pix_sorted, pix_sorted, right=False)
-
-            # ---------- 阶段 2：alpha 与混合（保留梯度） ----------
-            mu_u_sel = mu_u_c[gauss_sorted]
-            mu_v_sel = mu_v_c[gauss_sorted]
-            iA_sel = iA_c[gauss_sorted]
-            iB_sel = iB_c[gauss_sorted]
-            iC_sel = iC_c[gauss_sorted]
-            opa_sel = opa_c[gauss_sorted]
-            col_sel = col_c[gauss_sorted]
-
-            dx = x_coord_s - mu_u_sel
-            dy = y_coord_s - mu_v_sel
-            exponent = -(iA_sel * dx ** 2
-                         + 2 * iB_sel * dx * dy
-                         + iC_sel * dy ** 2) * 0.5
-            exponent = exponent.clamp(max=0)
-            a_sorted = exponent.exp() * opa_sel
-            c_sorted = col_sel
-
-            a_safe = a_sorted.clamp(max=1.0 - 1e-5)
-            log_ta = torch.log1p(-a_safe)
-            log_cum = torch.cumsum(log_ta, dim=0)
-            log_cum_shift = torch.cat([
-                torch.zeros(1, dtype=log_cum.dtype, device=log_cum.device),
-                log_cum[:-1]])
-
-            # 每个像素的透射率从分组边界开始累计，加上 chunk 外的 carry
-            seg_offset = log_cum_shift[group_start_pos]
-            log_T_before_chunk = log_cum_shift - seg_offset
-
-            carry = acc[pix_sorted, 3]
-            log_T_before = carry + log_T_before_chunk
-            T_before = torch.exp(log_T_before.clamp(min=-50.0))
-            weight = a_sorted * T_before
-
-            payload = torch.cat([
-                weight.unsqueeze(-1) * c_sorted,
-                log_ta.unsqueeze(-1),
-            ], dim=-1)
-            acc.index_add_(0, pix_sorted, payload)
-
-        # 直接由 acc 合成，省去 H×W 零基线物化
-        out_color = (acc[:, :3] + link).reshape(H, W, 3)
-        out_alpha = (1.0 - torch.exp(acc[:, 3].clamp(min=-50.0)) + link).reshape(H, W)
-
-        out_color = out_color + background.view(1, 1, 3) * (1.0 - out_alpha.unsqueeze(-1))
-        return out_color, out_alpha
+    gaussians.positions = new_pos.requires_grad_(True)
+    gaussians.log_scales = new_log_scales.requires_grad_(True)
+    gaussians.opacities_raw = new_opa.requires_grad_(True)
+    gaussians.rotations = new_rot.requires_grad_(True)
+    gaussians.sh_coeffs = new_sh.requires_grad_(True)
 
 
 # ---------- 损失函数 ----------
@@ -1818,7 +1301,7 @@ class LossDivergenceError(Exception):
 class Trainer:
     def __init__(self, gaussians: Gaussian3D, K: np.ndarray,
                  image_width: int, image_height: int, device: str = "cpu",
-                 rasterizer: Optional[DifferentiableRasterizer] = None,
+                 rasterizer: Optional[nn.Module] = None,
                  sh_degree: int = 3,
                  random_background: bool = True, train_focal: bool = True,
                  render_config: Optional[RenderConfig] = None,
@@ -1887,23 +1370,15 @@ class Trainer:
             grad_thresh_base, scale_thresh, min_opacity)
 
         if rasterizer is None:
-            self.rasterizer = DifferentiableRasterizer.from_config(
+            self.rasterizer = NvrtcTileRasterizer.from_config(
                 image_width, image_height, cfg)
         else:
             self.rasterizer = rasterizer
 
-        if isinstance(self.rasterizer, DifferentiableRasterizer):
-            use_nvrtc = (
-                self.rasterizer.backend != "pytorch"
-                and torch.cuda.is_available()
-                and str(device).startswith("cuda")
-                and self.render_config.source == "cuda-nvrtc"
-            )
-            if use_nvrtc:
-                logger.info(
-                    "使用 NVRTC 逐瓦片光栅化器（主路径，自动回退纯 PyTorch 逐像素；SH 最高 3 阶）。")
-            else:
-                logger.info("使用 PyTorch 逐像素光栅化器（SH 最高 3 阶）。")
+        if isinstance(self.rasterizer, NvrtcTileRasterizer):
+            logger.info("使用 NVRTC 逐瓦片光栅化器（SH 最高 3 阶）。")
+        elif self.render_config.source == "cuda-nvrtc":
+            logger.info("使用 NVRTC 逐瓦片光栅化器（SH 最高 3 阶）。")
         else:
             logger.info("使用自定义光栅化器（SH 最高 3 阶）。")
 
@@ -1913,7 +1388,6 @@ class Trainer:
             logger.info("[INIT] 已稠密化到 %d 个高斯", self.gaussians.num_gaussians)
         self._setup_optimizers()
         self._pre_train_cache_cleared = False
-        self._nvrtc_cap_downgraded = False
         self._oom_reduced_max_gaussians = None
 
     def _setup_optimizers(self):
@@ -2116,28 +1590,6 @@ class Trainer:
         del cov3d, rendered, target, l1_loss, ssim_loss, loss
         del opacities, means3D, sh_coeffs, params_to_clip
 
-        # NVRTC 运行期意外回退：同步把高斯上限降到 PyTorch 回退档位，避免慢路径大上限
-        if (isinstance(self.rasterizer, DifferentiableRasterizer)
-                and getattr(self.rasterizer, "_nvrtc_disabled", False)
-                and not self._nvrtc_cap_downgraded):
-            self._nvrtc_cap_downgraded = True
-            if self.render_config.source == "cuda-nvrtc":
-                legacy = _tune_for_gpu(max(float(self.render_config.hardware_gb), 0.0))
-                old_cap = int(self.adaptive_density.max_gaussians)
-                fb_cap = min(old_cap, int(legacy.max_gaussians))
-                if fb_cap < old_cap:
-                    self.adaptive_density.max_gaussians = fb_cap
-                    self.render_config = replace(self.render_config, max_gaussians=fb_cap)
-                    logger.warning(
-                        "[NVRTC 回退] 高斯上限 %d → %d（PyTorch 回退档位）",
-                        old_cap, fb_cap,
-                    )
-                    if self.gaussians.num_gaussians > fb_cap:
-                        n_pr = self.adaptive_density.prune(enforce_cap=True)
-                        self.adaptive_density._cadence = 0
-                        logger.warning("[NVRTC 回退] 已裁剪 %d 个高斯，剩余 %d 个",
-                                       n_pr, self.gaussians.num_gaussians)
-
         if self.adaptive_density is not None:
             self.adaptive_density.step()
         return loss_val
@@ -2169,8 +1621,6 @@ class Trainer:
 
                 if stop_event and stop_event.is_set():
                     raise KeyboardInterrupt("Stopped by user")
-                if isinstance(frame, str):
-                    frame = _load_frame_from_path(frame)
                 pose = camera_poses[i] if i < len(camera_poses) else None
                 if pose is None:
                     continue

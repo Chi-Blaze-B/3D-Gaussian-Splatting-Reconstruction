@@ -30,13 +30,39 @@ from frames import (
 )
 from poses import estimate_poses, CameraPose, FrameStatus
 from point_cloud import initialize_gaussians, sample_point_colors
-from gaussian import (
-    Gaussian3D, Trainer, LazyFrames, LossDivergenceError,
-    auto_tune_config,
-)
+import nvrtc_tile_rasterizer
+import pytorch_pixel_rasterizer
+from frame_cache import LazyFrames
 from exporter import export_training_checkpoint
 
 logger = logging.getLogger(__name__)
+
+
+def format_duration(seconds: float) -> str:
+    """把秒数格式化为 小时/分钟/秒 文本，短时长保留一位小数。"""
+    seconds = max(0.0, float(seconds))
+    total = int(seconds)
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}小时{minutes:02d}分{secs:02d}秒"
+    if minutes > 0:
+        return f"{minutes}分{secs:02d}秒"
+    return f"{seconds:.1f}秒"
+
+
+def format_count_4(value: int) -> str:
+    """每四位插入英文逗号（万进制分组），如 633347 -> 63,3347。"""
+    s = str(int(value))
+    sign = "-" if s.startswith("-") else ""
+    digits = s.lstrip("-")
+    parts = []
+    while len(digits) > 4:
+        parts.insert(0, digits[-4:])
+        digits = digits[:-4]
+    if digits:
+        parts.insert(0, digits)
+    return sign + ",".join(parts)
 
 
 def setup_logging() -> None:
@@ -99,12 +125,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--pose-estimator", type=str,
         choices=["opencv", "colmap"], default="opencv",
-        help="相机位姿估计后端（opencv=内置自研增量式 SfM（ORB/SIFT，另含实验性 RootSIFT），colmap=外部 COLMAP）",
+        help="相机位姿估计后端（opencv=内置增量式 SfM（ORB/SIFT，另含实验性 RootSIFT），colmap=外部 COLMAP）",
     )
     parser.add_argument(
         "--feature-type", type=str,
         choices=["orb", "sift", "rootsift"], default="orb",
-        help="内置自研 SfM 的特征描述子（orb=快速二进制，sift=鲁棒浮点，"
+        help="内置 SfM 的特征描述子（orb=快速二进制，sift=鲁棒浮点，"
              "rootsift=RootSIFT 归一化 SIFT，实验性选项，暂不推荐使用）",
     )
     parser.add_argument(
@@ -123,7 +149,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--global-matching", action="store_true",
-        help="启用全局匹配扩展（需要回环检测开启；仅自研 SfM 生效）",
+        help="启用全局匹配扩展（需要回环检测开启；仅内置 SfM 生效）",
     )
     parser.add_argument(
         "--no-self-calibrate", action="store_true",
@@ -135,19 +161,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--rot-edge-weight", type=float, default=None,
-        help="两视图旋转一致性边权重（默认 100；0 关闭；仅自研 SfM 生效）",
+        help="两视图旋转一致性边权重（默认 100；0 关闭；仅内置 SfM 生效）",
     )
     parser.add_argument(
         "--pose-outlier-deg", type=float, default=None,
-        help="位姿离群检测角度阈值（默认 12°；0 关闭；仅自研 SfM 生效）",
+        help="位姿离群检测角度阈值（默认 12°；0 关闭；仅内置 SfM 生效）",
     )
     parser.add_argument(
         "--ba-threads", type=int, default=1,
-        help="BA（pyceres）线程数（默认 1；仅自研 SfM 生效）",
+        help="BA（pyceres）线程数（默认 1；仅内置 SfM 生效）",
     )
     parser.add_argument(
         "--feat-workers", type=int, default=None,
-        help="特征提取并行进程数（默认自动；仅自研 SfM 生效）",
+        help="特征提取并行进程数（默认自动；仅内置 SfM 生效）",
     )
     parser.add_argument(
         "--no-accel", action="store_true",
@@ -285,9 +311,49 @@ def probe_input_dims_for_show_config(args) -> tuple:
     return None, None
 
 
+def _switch_trainer_to_pytorch(trainer, device: str, image_width: int, image_height: int):
+    """NVRTC 运行期失败时由 CLI 切换 PyTorch 逐像素后端（按 PyTorch 档位重算并修剪超限高斯）。"""
+    pt_cfg = pytorch_pixel_rasterizer.auto_tune_config(
+        device=device, image_width=image_width, image_height=image_height)
+    old_cap = int(trainer.adaptive_density.max_gaussians)
+    new_cap = min(old_cap, int(pt_cfg.max_gaussians))
+    if new_cap < old_cap:
+        trainer.adaptive_density.max_gaussians = new_cap
+        if trainer.gaussians.num_gaussians > new_cap:
+            n_pr = trainer.adaptive_density.prune(enforce_cap=True)
+            trainer.adaptive_density._cadence = 0
+            logger.warning("[NVRTC 回退] 按 PyTorch 上限裁剪 %d 个高斯，剩余 %d 个",
+                           n_pr, trainer.gaussians.num_gaussians)
+    cfg = replace(pt_cfg, max_gaussians=new_cap)
+    trainer.render_config = cfg
+    trainer.rasterizer = pytorch_pixel_rasterizer.make_rasterizer(
+        image_width, image_height, cfg)
+    logger.warning(
+        "[NVRTC 回退] 已切换 PyTorch 逐像素后端：raster_chunk=%d radius_max=%d max_gaussians=%s",
+        cfg.raster_chunk, cfg.radius_max, format_count_4(cfg.max_gaussians))
+    return cfg
+
+
+def _select_backend_and_config(device: str, image_width=None, image_height=None):
+    """同时引入 NVRTC / PyTorch 后端，按设备与 NVRTC 预检决定调用；NVRTC 不可用时回退 PyTorch。"""
+    if str(device).startswith("cuda") and torch.cuda.is_available():
+        ok, reason = nvrtc_tile_rasterizer.preflight(device)
+        if ok:
+            try:
+                cfg = nvrtc_tile_rasterizer.auto_tune_config(
+                    device=device, image_width=image_width, image_height=image_height)
+                return nvrtc_tile_rasterizer, cfg
+            except Exception as exc:
+                reason = str(exc) or type(exc).__name__
+        logger.warning("[AutoTune] NVRTC 不可用（%s），回退 PyTorch 逐像素后端", reason)
+    cfg = pytorch_pixel_rasterizer.auto_tune_config(
+        device=device, image_width=image_width, image_height=image_height)
+    return pytorch_pixel_rasterizer, cfg
+
+
 def print_render_config(device: str, image_width=None, image_height=None,
                         max_gaussians=None) -> None:
-    cfg = auto_tune_config(device=device, image_width=image_width, image_height=image_height)
+    _, cfg = _select_backend_and_config(device, image_width, image_height)
     auto_max = cfg.max_gaussians
     override = int(max_gaussians) if max_gaussians is not None else None
     if override is not None and override != auto_max:
@@ -298,11 +364,11 @@ def print_render_config(device: str, image_width=None, image_height=None,
         else:
             res_label = "1920x1080（参考：未探测到输入，训练时按实际帧尺寸重算）"
     else:
-        res_label = "不适用（回退 / CPU 档位与帧分辨率无关）"
+        res_label = "不适用（PyTorch 逐像素档位与帧分辨率无关）"
     if cfg.source == "cuda-nvrtc":
         backend_label = "NVRTC 逐瓦片"
     elif str(device).startswith("cuda"):
-        backend_label = "PyTorch 逐像素（回退）"
+        backend_label = "PyTorch 逐像素"
     else:
         backend_label = "PyTorch 逐像素（CPU）"
     print("硬件自适应渲染配置：")
@@ -311,12 +377,15 @@ def print_render_config(device: str, image_width=None, image_height=None,
     print(f"  分档来源:      {cfg.source}")
     print(f"  硬件容量:      {cfg.hardware_gb:.1f} GB")
     print(f"  帧分辨率:      {res_label}")
-    print(f"  raster_chunk:  {cfg.raster_chunk}")
+    if cfg.source == "cuda-nvrtc":
+        print("  raster_chunk:  不适用（NVRTC 不使用分块）")
+    else:
+        print(f"  raster_chunk:  {cfg.raster_chunk}")
     print(f"  radius_max:    {cfg.radius_max}")
     print(f"  max_span:      {cfg.max_span}")
-    max_label = f"{cfg.max_gaussians}"
+    max_label = format_count_4(cfg.max_gaussians)
     if override is not None and override != auto_max:
-        max_label += f"（手动覆盖，自动值 {auto_max}）"
+        max_label += f"（手动覆盖，自动值 {format_count_4(auto_max)}）"
     print(f"  max_gaussians: {max_label}")
     if cfg.source == "cuda-nvrtc":
         print("  （NVRTC 档位已按帧分辨率扣除固定显存开销，并同时受稠密化瞬时峰值约束）")
@@ -653,10 +722,10 @@ def run_pipeline(args: argparse.Namespace) -> None:
             except (ImportError, RuntimeError) as e:
                 logger.error("COLMAP 失败: %s。请安装 COLMAP 或改用 --pose-estimator opencv。", e)
                 sys.exit(1)
-        else:  # opencv（内置自研 SfM 后端）
+        else:  # opencv（内置 SfM 后端）
             try:
                 logger.info(
-                    "自研 SfM 配置：特征=%s，初始焦距猜测=%s，自标定=%s，回环=%s，PGO=%s，"
+                    "内置 SfM 配置：特征=%s，初始焦距猜测=%s，自标定=%s，回环=%s，PGO=%s，"
                     "全局匹配=%s，Cython 加速=%s",
                     args.feature_type,
                     "开" if args.use_focal_guess else "关",
@@ -846,29 +915,38 @@ def run_pipeline(args: argparse.Namespace) -> None:
     if args.train_focal:
         logger.info("焦距自校准: 已启用")
 
-    gaussians = Gaussian3D()
-    gaussians.initialize_from_dict(gauss_init, device=device)
-
-    # max_gaussians 只覆盖密度上限，光栅化器参数仍按设备与帧分辨率自动分档
-    render_config = auto_tune_config(device=device, image_width=w, image_height=h)
+    # 同时引入 NVRTC / PyTorch 后端，由 CLI 按设备与 NVRTC 预检决定调用并推导参数
+    backend, render_config = _select_backend_and_config(device, w, h)
     if args.max_gaussians is not None and args.max_gaussians != render_config.max_gaussians:
         old_max = render_config.max_gaussians
         render_config = replace(render_config, max_gaussians=int(args.max_gaussians))
-        logger.info("max_gaussians 覆盖：%d → %d", old_max, render_config.max_gaussians)
+        logger.info("max_gaussians 覆盖：%s → %s",
+                    format_count_4(old_max), format_count_4(render_config.max_gaussians))
 
-    logger.info("渲染配置（设备=%s，帧 %dx%d）：raster_chunk=%d radius_max=%d max_span=%d "
-                "max_gaussians=%d (来源=%s, 硬件 %.1fGB)",
-                device, w, h, render_config.raster_chunk, render_config.radius_max,
-                render_config.max_span, render_config.max_gaussians,
-                render_config.source, render_config.hardware_gb)
+    gaussians = backend.Gaussian3D()
+    gaussians.initialize_from_dict(gauss_init, device=device)
 
-    trainer = Trainer(
+    if render_config.source == "cuda-nvrtc":
+        logger.info("渲染配置（设备=%s，帧 %dx%d）：radius_max=%d max_span=%d "
+                    "max_gaussians=%s (来源=%s, 硬件 %.1fGB)",
+                    device, w, h, render_config.radius_max, render_config.max_span,
+                    format_count_4(render_config.max_gaussians), render_config.source,
+                    render_config.hardware_gb)
+    else:
+        logger.info("渲染配置（设备=%s，帧 %dx%d）：raster_chunk=%d radius_max=%d max_span=%d "
+                    "max_gaussians=%s (来源=%s, 硬件 %.1fGB)",
+                    device, w, h, render_config.raster_chunk, render_config.radius_max,
+                    render_config.max_span, format_count_4(render_config.max_gaussians),
+                    render_config.source, render_config.hardware_gb)
+
+    rasterizer = backend.make_rasterizer(w, h, render_config)
+    trainer = backend.Trainer(
         gaussians=gaussians,
         K=K,
         image_width=w,
         image_height=h,
         device=device,
-        rasterizer=None,
+        rasterizer=rasterizer,
         sh_degree=args.sh_degree,
         random_background=args.random_background,
         train_focal=args.train_focal,
@@ -915,7 +993,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
                 start_frame=start_frame,
             )
             start_frame = 0
-        except LossDivergenceError as e:
+        except backend.LossDivergenceError as e:
             logger.warning("损失发散: %s", e)
             trainer.save_training_state(str(pt_ckpt))
             break
@@ -924,11 +1002,31 @@ def run_pipeline(args: argparse.Namespace) -> None:
             trainer.save_training_state(str(pt_ckpt))
             logger.info("检查点已保存。可用 --resume-dir %s 续训", workdir)
             sys.exit(0)
+        except Exception as e:
+            if getattr(trainer.render_config, "source", "") != "cuda-nvrtc":
+                raise
+            logger.warning("NVRTC 训练执行失败（%s），回退 PyTorch 逐像素后端", e)
+            _switch_trainer_to_pytorch(trainer, device, w, h)
+            try:
+                avg_loss = trainer.train_epoch(
+                    frames_iter=frames,
+                    camera_poses=train_poses,
+                    stop_event=None,
+                    progress_callback=None,
+                    loss_threshold=1.0,
+                    checkpoint_path=str(pt_ckpt),
+                    start_frame=0,
+                )
+                start_frame = 0
+            except Exception as e2:
+                logger.error("回退 PyTorch 后训练仍失败: %s", e2)
+                trainer.save_training_state(str(pt_ckpt))
+                raise
 
         if epoch % max(1, args.eval_every) == 0 or epoch == start_epoch:
             elapsed = time.time() - training_start
-            logger.info("轮次 %5d/%d | 损失: %.6f | 耗时: %.1fs | 高斯数: %d",
-                        epoch, args.num_epochs, avg_loss, elapsed,
+            logger.info("轮次 %5d/%d | 损失: %.6f | 耗时: %s | 高斯数: %d",
+                        epoch, args.num_epochs, avg_loss, format_duration(elapsed),
                         trainer.gaussians.num_gaussians)
 
         if avg_loss < best_loss:
@@ -936,7 +1034,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
             trainer.save_training_state(str(workdir / "best_training_state.pt"))
 
     total_train = time.time() - training_start
-    logger.info("训练完成。最佳损失: %.6f（耗时 %.1fs）", best_loss, total_train)
+    logger.info("训练完成。最佳损失: %.6f（耗时 %s）", best_loss, format_duration(total_train))
 
     # 步骤 5：导出
     logger.info("[5/5] 正在导出 PLY...")
@@ -945,7 +1043,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
     total = time.time() - overall_start
     logger.info("=" * 60)
     logger.info("完成！输出文件: %s", os.path.abspath(args.output))
-    logger.info("总耗时: %.1fs", total)
+    logger.info("总耗时: %s", format_duration(total))
     logger.info("=" * 60)
 
 

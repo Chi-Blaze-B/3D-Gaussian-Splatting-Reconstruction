@@ -6,7 +6,7 @@
 #       CPU:  pip install torch --index-url https://download.pytorch.org/whl/cpu
 #   · OpenCV 必须用 headless 版本（避免与 PySide6 的 Qt 冲突）。
 #   · COLMAP（可选，--pose-estimator colmap）需用户自行安装并加入 PATH（见 README）。
-#   · 自研 SfM 后端（poses.py）额外需要 scikit-learn（回环词袋）、joblib（特征提取多进程）
+#   · 内置 SfM 后端（poses.py）额外需要 scikit-learn（回环词袋）、joblib（特征提取多进程）
 #     与 pyceres（BA / PGO 求解）；仓库自带预编译 sfm_accel.pyd（可选 Cython 加速，
 #     加载失败时自动回退纯 Python，结果一致）。
 
